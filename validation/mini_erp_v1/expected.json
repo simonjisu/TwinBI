@@ -1,0 +1,51 @@
+{
+  "workflow": "region_revenue_ranking",
+  "currency": "KRW",
+  "rows": [
+    {
+      "rank": 1,
+      "region": "Seoul",
+      "sale_count": 4,
+      "quantity": 10,
+      "revenue": "1370.00",
+      "cost": "550.00",
+      "gross_margin": "820.00"
+    },
+    {
+      "rank": 2,
+      "region": "Incheon",
+      "sale_count": 3,
+      "quantity": 12,
+      "revenue": "1310.00",
+      "cost": "590.00",
+      "gross_margin": "720.00"
+    },
+    {
+      "rank": 3,
+      "region": "Busan",
+      "sale_count": 3,
+      "quantity": 8,
+      "revenue": "940.00",
+      "cost": "330.00",
+      "gross_margin": "610.00"
+    },
+    {
+      "rank": 4,
+      "region": "",
+      "sale_count": 1,
+      "quantity": 3,
+      "revenue": "120.00",
+      "cost": "50.00",
+      "gross_margin": "70.00"
+    },
+    {
+      "rank": 5,
+      "region": null,
+      "sale_count": 1,
+      "quantity": 2,
+      "revenue": "90.00",
+      "cost": "40.00",
+      "gross_margin": "50.00"
+    }
+  ]
+}

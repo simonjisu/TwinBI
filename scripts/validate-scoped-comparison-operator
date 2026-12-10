@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Fake-HTTP, actual component/OS-journal tests. No service/DB/model calls."""
+from copy import deepcopy
+from datetime import datetime,timedelta,timezone
+import hashlib
+from http.cookiejar import Cookie,CookieJar
+import importlib.util
+import json,os
+from pathlib import Path
+import socket,sys,tempfile,unittest
+from unittest.mock import patch
+from uuid import uuid4
+ROOT=Path(__file__).resolve().parents[1];sys.path[:0]=[str(ROOT/'scripts'),str(ROOT/'runtime/api')]
+
+def deny(event,args):
+    if event.startswith(('socket.','subprocess.')) or event in ('os.system','os.posix_spawn'):
+        raise AssertionError('offline operator check attempted IO')
+sys.addaudithook(deny)
+import scoped_comparison_operator as op
+import scoped_comparison as scoped
+from cost_context import POLICY,summary,unit_cost_period_comparison
+from mcp_contract import APPROVED,build_pin,digest,encoded
+from workflow_graph import validate_graph
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.private=Path(self.tmp.name)/'private';self.private.mkdir(mode=0o700)
+        self.receipt_dir=Path(self.tmp.name)/'receipt';self.receipt_dir.mkdir(mode=0o700)
+        self.receipt=self.receipt_dir/'runtime.json'
+        self.sid,self.dataset,self.source,self.key=[str(uuid4()) for _ in range(4)]
+        self.cookies=CookieJar()
+        for name,value in [('twinbi_session',self.sid+'.'+'s'*43),('twinbi_csrf','c'*43)]:
+            self.cookies.set_cookie(Cookie(0,name,value,None,False,'localhost.local',False,False,'/',True,False,None,True,None,None,{}))
+        self.args=dict(session_id=self.sid,dashboard_id=4,dataset_id=self.dataset,source_id=self.source,
+            state_revision=7,api_container_id='a'*64,receipt_path=self.receipt,journal_dir=self.private,
+            cookies=self.cookies,csrf='c'*43,idempotency_key=self.key)
+        self.state={'normalization_version':3,'workspace_id':'ws_alpha','session_id':self.sid,'superset_dashboard_id':4,
+            'revision':7,'chart_selection':None,'active_tabs':['TAB-cost-profit'],
+            'filters':[{'column':'product','values':['A']},{'column':'invoice_month','values':['2026-02-01']}],
+            'observed_at':datetime.now(timezone.utc).isoformat(),'superset_filter_state_key':'fixture-only'}
+        now=datetime.now(timezone.utc)
+        self.record=dict(kind='operator_runtime_hash_receipt_v1',captured_at=now.isoformat(),expires_at=(now+timedelta(seconds=120)).isoformat(),origin=op.ORIGIN,api_container_id='a'*64,api_image_id='sha256:'+'b'*64,build_pin=op.EXPECTED_PIN,
+            api_files={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(op.API.glob('*.py'))},workspace_id='ws_alpha',user_id='user_alpha',session_id=self.sid,dashboard_id=4,dataset_id=self.dataset,source_id=self.source,company_id=1,mapping_id='invoiced_product_cost_v1',reader='odoo_cost_analytics')
+        self.record['api_files']['requirements.lock']=hashlib.sha256((op.API/'requirements.lock').read_bytes()).hexdigest()
+        self.write_receipt();self.events=[]
+
+    def write_receipt(self):
+        self.receipt.write_text(json.dumps(self.record));self.receipt.chmod(0o600)
+
+    def stages(self, prior='1000'):
+        graph=scoped.fixed_graph();plan=validate_graph(graph)
+        dash=dict(workspace_id='ws_alpha',user_id='user_alpha',session_id=self.sid,dashboard_id=4,kind='cost',dataset_id=self.dataset,binding={'source_id':self.source})
+        scope=dict(dashboard=dash,state=deepcopy(self.state),dataset_id=self.dataset,source_id=self.source,
+            approval={'dataset_id':self.dataset,'source_id':self.source,'binding':dash['binding'],
+            'principal':'odoo_cost_analytics','mapping_id':'invoiced_product_cost_v1','policy':POLICY,
+            'host':'odoo-cost-db','hostaddr':'172.20.0.2','port':5432,'sslmode':'disable'},draft_revision=1,activation=None,authorization_kind=scoped.AUTHORIZATION)
+        run=dict(run_id=str(uuid4()),definition_id=str(uuid4()),workspace_id='ws_alpha',session_id=self.sid,superset_dashboard_id=4,
+            mode='draft',version_id=None,activation_id=None,retry_of=None,scope_json=scope,graph_json=graph,graph_hash=plan['hash'],
+            pins_json=plan['tool_pins'],inputs_json={},status='running',status_basis='persisted',revision=1,idempotency_key=self.key,
+            tool_calls=0,budget={'tool_calls':0,'model_called':False})
+        scope['comparison_binding']=scoped.bind(run,scoped.capture({n:APPROVED[n]['tool'] for n in scoped.TOOLS},build_pin()))
+        first=deepcopy(run);second=deepcopy(run);second.update(revision=2,tool_calls=1);second['budget']['tool_calls']=1
+        native_summary=lambda c:summary([{'quantity':'10','cogs':c,'revenue':'2000','gross_profit':str(2000-int(c))}])
+        native={'run_id':str(uuid4()),'input':{'products':['A'],'current_month':'2026-02-01','comparison_month':'2026-01-01'},
+            'result':{'current':native_summary('1200'),'comparison':native_summary(prior),'comparison_status':'ready'},
+            'evidence':{'queried_at':datetime.now(timezone.utc).isoformat(),'analysis_state':self.state}}
+        output={'summary_run_id':native['run_id'],'input':native['input'],
+            'result':unit_cost_period_comparison(native['input'],native['result'],self.state),
+            'evidence':{'summary_hash':digest({k:native[k] for k in ('input','result','evidence')}),
+            'queried_at':native['evidence']['queried_at'],'derived_at':datetime.now(timezone.utc).isoformat(),
+            'source_id':self.source,'dataset_id':self.dataset,'analysis_state':self.state,'policy':POLICY}}
+        final=deepcopy(run);final.update(status='succeeded',revision=3,tool_calls=2);final['budget']['tool_calls']=2
+        final['nodes']=[{'node_id':'summary','status':'succeeded','output_json':native},{'node_id':'compare','status':'succeeded','output_json':output}]
+        final['draft_references']=scoped.draft_references(final)
+        return [first,second,final]
+
+    def wire(self, stages, mutate=None, fail_start=False):
+        def fake(method,path,body=None):
+            self.events.append((method,path,body))
+            if method=='GET':return deepcopy(self.state)
+            journal=(self.private/op.JOURNAL).read_text()
+            self.assertIn('start_intent',journal)
+            self.assertNotIn('c'*43,journal);self.assertNotIn('s'*43,journal)
+            if path.endswith('/cancel'):return {'run_id':stages[0]['run_id'],'status':'cancelled','session_id':self.sid,'workspace_id':'ws_alpha','superset_dashboard_id':4}
+            if path.endswith('/comparison-draft-runs'):
+                if fail_start:raise TimeoutError('SYNTHETIC_PRIVATE_CANARY')
+                self.assertEqual(body,{'dataset_id':self.dataset,'expected_state_revision':7,'idempotency_key':self.key})
+                result=deepcopy(stages[0])
+            else:
+                self.assertIn('advance_intent',journal)
+                result=deepcopy(stages[1 if len([e for e in self.events if e[1].endswith('/advance')])==1 else 2])
+            if mutate:mutate(result,path)
+            return result
+        return fake
+
+    def test_success_math_two_refs_and_durable_post_intents(self):
+        trial=op.ScopedTrial(**self.args);synced=[]
+        real=os.fsync
+        def fsync(fd):synced.append(os.fstat(fd).st_mode);return real(fd)
+        def wire(*a):
+            self.assertTrue(len(synced)>=2);return self.wire(self.stages_saved)(*a)
+        self.stages_saved=self.stages()
+        with patch.object(trial,'_wire',side_effect=wire),patch.object(op.os,'fsync',side_effect=fsync):result=trial.execute()
+        self.assertEqual(result['comparison_status'],'ready');self.assertEqual(result['comparison']['difference'],'20')
+        self.assertEqual(result['comparison']['change_ratio'],'0.2')
+        self.assertEqual(len(result['draft_references']['references']),2)
+        self.assertEqual([e[1].rsplit('/',1)[-1] for e in self.events],['state','comparison-draft-runs','advance','advance'])
+        self.assertEqual((self.private/op.JOURNAL).stat().st_mode&0o777,0o600)
+
+    def test_zero_denominator_remains_diagnostic(self):
+        trial=op.ScopedTrial(**self.args)
+        with patch.object(trial,'_wire',side_effect=self.wire(self.stages('0'))):result=trial.execute()
+        self.assertEqual(result['comparison_status'],'zero_previous');self.assertIsNone(result['comparison']['change_ratio'])
+
+    def test_receipt_pin_tenant_expiry_and_file_guards_before_http(self):
+        for field,value in [('build_pin','0'*64),('origin','http://127.0.0.1:5173'),('workspace_id','other'),('company_id',True),('kind','verified'),('expires_at','2020-01-01T00:00:00+00:00')]:
+            with self.subTest(field=field):
+                self.record[field]=value;self.write_receipt();trial=op.ScopedTrial(**self.args)
+                with patch.object(trial,'_wire',side_effect=AssertionError('HTTP before receipt')):
+                    with self.assertRaises(op.TrialRejected):trial.execute()
+                (self.private/op.JOURNAL).unlink()
+                self.setUp_record_reset(field)
+        self.receipt.chmod(0o644);trial=op.ScopedTrial(**self.args)
+        with patch.object(trial,'_wire',side_effect=AssertionError('HTTP before fileguard')):
+            with self.assertRaises(op.TrialRejected):trial.execute()
+
+    def setUp_record_reset(self, field):
+        replacements={'build_pin':op.EXPECTED_PIN,'origin':op.ORIGIN,'workspace_id':'ws_alpha','company_id':1,'kind':'operator_runtime_hash_receipt_v1','expires_at':(datetime.now(timezone.utc)+timedelta(seconds=120)).isoformat()}
+        self.record[field]=replacements[field];self.write_receipt()
+
+    def test_post_start_pin_change_no_advance_only_owned_cancel(self):
+        trial=op.ScopedTrial(**self.args)
+        def mutate(run,path):run['scope_json']['comparison_binding']['snapshot']['build_pin']='0'*64
+        with patch.object(trial,'_wire',side_effect=self.wire(self.stages(),mutate)):
+            with self.assertRaises(op.TrialRejected):trial.execute()
+        self.assertEqual([e[1].rsplit('/',1)[-1] for e in self.events],['state','comparison-draft-runs'])
+
+    def test_foreign_response_never_cancelled(self):
+        trial=op.ScopedTrial(**self.args)
+        def mutate(run,path):run['workspace_id']='foreign'
+        with patch.object(trial,'_wire',side_effect=self.wire(self.stages(),mutate)):
+            with self.assertRaises(op.TrialRejected):trial.execute()
+        self.assertFalse(any(e[1].endswith(('/advance','/cancel')) for e in self.events))
+
+    def test_uncertain_start_and_reinstantiation_never_retry(self):
+        trial=op.ScopedTrial(**self.args)
+        with patch.object(trial,'_wire',side_effect=self.wire(self.stages(),fail_start=True)):
+            with self.assertRaises(op.TrialRejected) as caught:trial.execute()
+        self.assertNotIn('CANARY',str(caught.exception))
+        again=op.ScopedTrial(**self.args)
+        with patch.object(again,'_wire',side_effect=AssertionError('reentered')):
+            with self.assertRaises(op.TrialRejected):again.execute()
+        self.assertEqual(len([e for e in self.events if e[0]=='POST']),1)
+
+    def test_limits_invalid_state_refs_math_and_fsync(self):
+        trial=op.ScopedTrial(**self.args)
+        with patch.object(op.os,'fsync',side_effect=OSError('PRIVATE_CANARY')),patch.object(trial,'_wire',side_effect=AssertionError('POST without durable journal')):
+            with self.assertRaises(op.TrialRejected):trial.execute()
+        (self.private/op.JOURNAL).unlink()
+        trial=op.ScopedTrial(**self.args);stages=self.stages();self.state['filters'][0]['values']=['B']
+        with patch.object(trial,'_wire',side_effect=self.wire(stages)):
+            with self.assertRaises(op.TrialRejected):trial.execute()
+        self.assertFalse(any(e[0]=='POST' for e in self.events))
+
+    def test_cookie_injection_endpoint_proxy_and_redirect_guards(self):
+        with self.assertRaises(op.TrialRejected):op.ScopedTrial(**{**self.args,'csrf':'bad\r\nSECRET'})
+        trial=op.ScopedTrial(**self.args)
+        with self.assertRaises(op.TrialRejected):trial._wire('POST','http://external.invalid',{})
+        with self.assertRaises(op.TrialRejected):op.NoRedirect().redirect_request(None,None,None,None,None)
+        self.assertTrue(any(isinstance(h,op.NoRedirect) for h in trial.opener.handlers))
+        self.assertFalse(any(isinstance(h,op.ProxyHandler) and h.proxies for h in trial.opener.handlers))
+
+    def test_unrelated_same_owner_or_preexecuted_first_run_never_cancelled(self):
+        for kind in ('key','state','preexecuted'):
+            trial=op.ScopedTrial(**self.args);stages=self.stages();self.events=[]
+            if kind=='key':stages[0]['idempotency_key']=str(uuid4())
+            elif kind=='state':stages[0]['scope_json']['state']['revision']=8
+            else:stages[0]['tool_calls']=1;stages[0]['budget']['tool_calls']=1
+            with patch.object(trial,'_wire',side_effect=self.wire(stages)):
+                with self.assertRaises(op.TrialRejected):trial.execute()
+            self.assertFalse(any(e[1].endswith(('/advance','/cancel')) for e in self.events))
+            (self.private/op.JOURNAL).unlink()
+
+    def test_bad_refs_or_computed_output_stop_and_cancel_only_verified_run(self):
+        for kind in ('refs','math','queried_at','calls'):
+            trial=op.ScopedTrial(**self.args);stages=self.stages();self.events=[]
+            if kind=='refs':stages[2]['draft_references']['references'][0]['field_path']=['wrong']
+            elif kind=='math':stages[2]['nodes'][1]['output_json']['result']['difference']='999'
+            elif kind=='queried_at':stages[2]['nodes'][1]['output_json']['evidence']['queried_at']='2020-01-01T00:00:00+00:00'
+            else:stages[1]['tool_calls']=3;stages[1]['budget']['tool_calls']=3
+            with patch.object(trial,'_wire',side_effect=self.wire(stages)):
+                with self.assertRaises(op.TrialRejected):trial.execute()
+            self.assertEqual(len([e for e in self.events if e[1].endswith('/cancel')]),1)
+            self.assertLessEqual(len([e for e in self.events if e[1].endswith('/advance')]),2)
+            (self.private/op.JOURNAL).unlink()
+
+    def test_real_transport_builds_only_exact_request_and_omits_BI_cookie(self):
+        self.cookies.set_cookie(Cookie(0,'session','BI_PRIVATE_CANARY',None,False,'localhost.local',False,False,'/',True,False,None,True,None,None,{}))
+        trial=op.ScopedTrial(**self.args)
+        jar=next(h.cookiejar for h in trial.opener.handlers if isinstance(h,op.HTTPCookieProcessor))
+        self.assertEqual({c.name for c in jar},{'twinbi_session','twinbi_csrf'})
+        trial.deadline=__import__('time').monotonic()+1
+        class Response:
+            status=200
+            def __enter__(inner):return inner
+            def __exit__(inner,*args):pass
+            def geturl(inner):return op.ORIGIN+trial.base+'/state'
+            def read(inner,limit):return json.dumps(self.state).encode()
+        with patch.object(trial.opener,'open',return_value=Response()) as opened:
+            self.assertEqual(trial._wire('GET',trial.base+'/state'),self.state)
+            request=opened.call_args.args[0]
+            self.assertEqual(request.full_url,'http://localhost:65175'+trial.base+'/state')
+            self.assertEqual(request.get_header('Origin'),op.ORIGIN)
+        with self.assertRaises(op.TrialRejected):trial._wire('GET',trial.base+'/state?url=external')
+
+    def test_late_body_cannot_succeed_or_send_followup(self):
+        trial=op.ScopedTrial(**self.args);stages=self.stages();clock=[0.0];sent=[]
+        class Response:
+            status=200
+            def __init__(inner,request):inner.request=request
+            def __enter__(inner):return inner
+            def __exit__(inner,*args):pass
+            def geturl(inner):return inner.request.full_url
+            def read(inner,limit):
+                if inner.request.get_method()=='GET':return json.dumps(self.state).encode()
+                clock[0]=121.0
+                return json.dumps(stages[0]).encode()
+        def opened(request,**kwargs):sent.append(request);return Response(request)
+        with patch.object(op.time,'monotonic',side_effect=lambda:clock[0]),patch.object(trial.opener,'open',side_effect=opened):
+            with self.assertRaises(op.TrialRejected):trial.execute()
+        self.assertEqual([r.get_method() for r in sent],['GET','POST'])
+        self.assertFalse(any(r.full_url.endswith(('/advance','/cancel')) for r in sent))
+        self.assertNotIn('finished',(self.private/op.JOURNAL).read_text())
+
+    def test_changed_same_source_reader_mapping_or_route_never_advanced_or_cancelled(self):
+        for field,value in [('principal','other_reader'),('mapping_id','other'),('host','other-db'),('hostaddr','172.20.0.3'),('port',5433),('sslmode','require'),('policy',{})]:
+            trial=op.ScopedTrial(**self.args);stages=self.stages();self.events=[]
+            run=stages[0];run['scope_json']['approval'][field]=value
+            run['scope_json']['comparison_binding']=scoped.bind(run,run['scope_json']['comparison_binding']['snapshot'])
+            scoped.validate(run)  # internally coherent server record, wrong approved operator route
+            with patch.object(trial,'_wire',side_effect=self.wire(stages)):
+                with self.assertRaises(op.TrialRejected):trial.execute()
+            self.assertFalse(any(e[1].endswith(('/advance','/cancel')) for e in self.events))
+            (self.private/op.JOURNAL).unlink()
+
+    def test_full_urllib_pipeline_blocks_response_BI_cookie(self):
+        from email.message import Message
+        from http.cookies import SimpleCookie
+        from io import BytesIO
+        from urllib.request import BaseHandler
+        from urllib.response import addinfourl
+        trial=op.ScopedTrial(**self.args);stages=self.stages();requests=[];advanced=[0]
+        class FakeHTTP(BaseHandler):
+            handler_order=100
+            def http_open(inner,request):
+                requests.append(request)
+                headers=Message()
+                if request.get_method()=='GET':
+                    body=self.state
+                    headers.add_header('Set-Cookie','session=RESPONSE_ONLY_COOKIE; Path=/')
+                elif request.full_url.endswith('/comparison-draft-runs'):body=stages[0]
+                else:
+                    advanced[0]+=1;body=stages[advanced[0]]
+                response=addinfourl(BytesIO(json.dumps(body).encode()),headers,request.full_url,200)
+                response.msg='OK';return response
+        trial.opener.add_handler(FakeHTTP())
+        result=trial.execute()
+        self.assertEqual(result['comparison_status'],'ready');self.assertEqual(len(requests),4)
+        for request in requests:
+            parsed=SimpleCookie();parsed.load(request.get_header('Cookie'))
+            self.assertEqual(set(parsed),{'twinbi_session','twinbi_csrf'})
+            self.assertEqual(parsed['twinbi_session'].value,self.sid+'.'+'s'*43)
+            self.assertEqual(parsed['twinbi_csrf'].value,'c'*43)
+            self.assertNotIn('RESPONSE_ONLY_COOKIE',request.get_header('Cookie'))
+            if request.get_method()=='POST':self.assertEqual(request.get_header('X-twinbi-csrf'),'c'*43)
+        jar=next(h.cookiejar for h in trial.opener.handlers if isinstance(h,op.HTTPCookieProcessor))
+        self.assertEqual({c.name for c in jar},{'twinbi_session','twinbi_csrf'})
+        # return_ok also blocks a non-App cookie inserted directly into RAM.
+        extra=Cookie(0,'session','DIRECT_RAM_CANARY',None,False,'localhost.local',False,False,'/',True,False,None,True,None,None,{})
+        jar.set_cookie(extra)
+        request=op.Request(op.ORIGIN+trial.base+'/state')
+        jar.add_cookie_header(request)
+        self.assertNotIn('DIRECT_RAM_CANARY',request.get_header('Cookie'))
+
+    def test_symlinks_and_hardlinks_rejected(self):
+        linked=self.receipt_dir/'linked.json';os.link(self.receipt,linked)
+        trial=op.ScopedTrial(**self.args)
+        with patch.object(trial,'_wire',side_effect=AssertionError('linked receipt admitted')):
+            with self.assertRaises(op.TrialRejected):trial.execute()
+        linked.unlink();(self.private/op.JOURNAL).unlink()
+        link=Path(self.tmp.name)/'link';link.symlink_to(self.private,target_is_directory=True)
+        trial=op.ScopedTrial(**{**self.args,'journal_dir':link})
+        with self.assertRaises(op.TrialRejected):trial.execute()
+
+if __name__=='__main__':unittest.main()

@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Genuine resolver/create/anchor functions with synthetic memory storage, never runtime proof."""
+import ast
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+from uuid import UUID
+
+ROOT = Path(__file__).resolve().parents[1]
+os.environ['DB_PASSWORD'] = 'OFFLINE_SYNTHETIC_ONLY'
+os.environ['TWINBI_PUBLIC_ORIGIN'] = 'http://localhost:65222'
+sys.path.insert(0, str(ROOT / 'runtime/api'))
+import anyio
+import analysis_evidence as aer
+from analysis_scope import OwnedDashboard
+import context_resolver as resolver
+import evidence_retrieval as retrieval
+import workflow_chat
+from validate_d3 import decoded_public
+
+IO_ATTEMPTS = []
+def deny(*args, **kwargs):
+    IO_ATTEMPTS.append('blocked_IO')
+    raise AssertionError('offline I/O forbidden')
+def audit(event, args):
+    if event in ('socket.connect', 'socket.bind', 'socket.getaddrinfo', 'subprocess.Popen') or (
+        event == 'socket.__new__' and args[1] != socket.AF_UNIX):
+        deny()
+sys.addaudithook(audit)
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.dashboard = OwnedDashboard('session', 'reader', 'workspace', 7, None, None, 'cost',
+            UUID('11111111-1111-1111-1111-111111111111'), {'source_id': 'source', 'position': {
+                'TAB-profit': {'type': 'TAB', 'meta': {'text': 'Profit'}},
+                'chart': {'parents': ['TAB-profit'], 'meta': {'chartId': 2, 'sliceName': 'Profit'}}}})
+        self.state = {'workspace_id':'workspace','session_id':'session','superset_dashboard_id':7,
+            'filters': [{'column': 'product', 'values': ['Synthetic'], 'operator': 'IN'},
+            {'column': 'invoice_month', 'values': ['2026-02-01'], 'operator': 'IN'}],
+            'chart_selection': None, 'active_tabs': ['TAB-profit'], 'revision': 4}
+        self.records = [self.record('feb', '2026-02-01', '120'), self.record('jan', '2026-01-01', '100')]
+        self.parents = [self.parent('feb-parent', self.records[0]), self.parent('jan-parent', self.records[1])]
+
+    def record(self, identifier, month, value):
+        return {'id': identifier, 'owner': {'workspace_id': 'workspace', 'session_id': 'session',
+            'dashboard_id': 7, 'source_id': 'source', 'dataset_id': str(self.dashboard.dataset_id)},
+            'origin': {'kind': 'chart', 'contract': 'cost_profit', 'chart_id': 2},
+            'scope': {'metrics': aer.metric_specs(['가중 단위원가 (KRW/ea)', '매출 (KRW)']),
+                'filters': [{'column': 'product', 'values': ['Synthetic'], 'operator': 'IN'},
+                    {'column': 'invoice_month', 'values': [month], 'operator': 'IN'}],
+                'dimensions': ['product'], 'period_scope': 'selected_month', 'policy_version': 'w1-v1'},
+            'result': {'rows': [{'product': 'Synthetic', 'unit_cost': value, 'revenue': value}]},
+            'provenance': {'queried_at': datetime.now(timezone.utc).isoformat(),
+                'expires_at': (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()},
+            'eligibility': {'within_ttl': month == '2026-02-01'}}
+
+    def parent(self, identifier, record):
+        return {'turn_id': identifier, 'status': 'resolved', 'selected': [record['id']],
+            'selected_hashes': {record['id']: retrieval.record_hash(record)},
+            'intent': {'metric': 'unit_cost', 'operation': 'value', 'scope': 'current'}}
+
+    def context(self, question):
+        return resolver.prepare_context(self.records, self.parents, self.state, self.dashboard, question)
+
+    def proposal(self, context, ids=('feb',), metric='unit_cost', scope='previous'):
+        refs = [next(ref for ref, r in context['mapping'].items() if r['id'] == identifier) for identifier in ids]
+        return {'status': 'resolved', 'metric': metric, 'operation': 'value', 'scope': scope, 'candidate_refs': refs}
+
+    def guard(self, question, ids=('feb',), metric='unit_cost', scope='previous'):
+        context = self.context(question)
+        return resolver.calendar_scope_guard(question, self.state, self.proposal(context, ids, metric, scope), context, self.dashboard)
+
+    def run_resolve(self, question, ids=('feb',), metric='unit_cost', scope='previous', *, target_override=None, mutate=None, status='resolved', expect_create=True):
+        context = deepcopy(self.context(question))
+        target = 'difference' if scope == 'compare' else scope
+        if target_override is not None:
+            target = target_override
+        elif scope != 'current':
+            parent = next(ref for ref,p in context['parents'].items() if p['selected'] == [ids[-1]])
+            target += ':' + parent
+        contract = resolver.semantic_intent.contract(context, self.state, self.dashboard.kind)
+        selection = {'status': status, 'plan_ref': contract['public']['catalog_ref'] + '/' + metric + '.value/' + target if status == 'resolved' else ''}
+        store = {}; sql = []; fixture = self
+        class Connection:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def execute(self, query, args=None):
+                sql.append(query)
+                if 'FOR UPDATE' in query:
+                    row = ('new-turn', 'request-hash', {'status': 'resolving', 'question_state': fixture.state,
+                        'resolver': {'deadline': (datetime.now(timezone.utc) + timedelta(seconds=50)).isoformat()}})
+                elif 'SELECT e.evidence_json' in query:
+                    row = (store['turn'],) if args == ('new-turn', fixture.dashboard.session_id, fixture.dashboard.dashboard_id) else None
+                else: row = None
+                if query.startswith('UPDATE chat_evidence_turns SET evidence_json'):
+                    store['turn'] = json.loads(args[0])
+                return NS(fetchone=lambda: row)
+        def read(*args, evidence_ids=None):
+            if len(args) > 3: return deepcopy(next(r for r in fixture.records if r['id'] == args[3]))
+            return {'records': deepcopy([r for r in fixture.records if evidence_ids is None or r['id'] in evidence_ids])}
+        async def completion(*args):
+            self.outbound = deepcopy(args[0])
+            tag = json.loads(args[0]['messages'][1]['content'])['catalog_ref']
+            selection['plan_ref'] = tag + '/' + metric + '.value/' + target if status == 'resolved' else ''
+            if mutate: mutate()
+            return {'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': json.dumps(selection)}}]}
+        create = retrieval.create
+        with patch.object(resolver, 'load_context', return_value=context), patch.object(resolver, 'settings',
+            return_value={'model': 'twinbi-local', 'base_url': 'http://unused.invalid', 'timeout': 20}), \
+            patch.object(resolver, 'bounded_completion', completion), patch.object(resolver, 'fail', Mock(return_value={'status': 'failed'})), \
+            patch.object(retrieval, 'bounded_connect', lambda f: f), patch.object(aer, 'read', read), \
+            patch.object(retrieval, 'history', side_effect=lambda *a: {p['turn_id']: deepcopy(p) for p in fixture.parents if p['turn_id'] in a[3]}), \
+            patch.object(retrieval, 'find_owned_dashboard', return_value=self.dashboard), \
+            patch.object(retrieval, 'create', wraps=create) as called:
+            result = anyio.run(resolver.resolve, Connection, self.dashboard, self.state,
+                {'message': question, 'idempotency_key': 'once'}, 'new-turn', 'request-hash')
+        self.assertEqual(called.called, expect_create)
+        return result, Connection, selection, sql
+
+    def test_semantic_clear_without_sources_and_old_NE_is_not_recovered(self):
+        self.records = []; self.parents = []
+        result, _, _, _ = self.run_resolve('unit cost?', scope='current')
+        self.assertEqual(result['status'], 'needs_evidence'); self.assertEqual(result['intent']['metric'], 'unit_cost')
+        self.assertTrue(result['resolver']['semantic_intent_accepted']); self.assertFalse(result['resolver']['model_selection_accepted'])
+        self.assertEqual(result['cards'], []); self.assertEqual(result['claims'], [])
+        public = json.loads(self.outbound['messages'][1]['content'])
+        self.assertNotIn('candidates', public); self.assertNotIn('Synthetic', json.dumps(public))
+        self.assertIn('month_difference', public['targets'])
+        for status in ('ambiguous', 'unsupported'):
+            result, _, _, _ = self.run_resolve('unit cost?', scope='current', status=status)
+            self.assertEqual(result['status'], status); self.assertFalse(result['resolver']['semantic_intent_accepted'])
+        result, _, _, _ = self.run_resolve('unit cost?', scope='current', status='needs_evidence', expect_create=False)
+        self.assertEqual(result['status'], 'failed')
+
+    def test_semantic_calendar_without_parent_and_wrong_relation_preserve_approval_boundary(self):
+        self.parents = []
+        result, connection, _, _ = self.run_resolve('전월보다 얼마나 올랐어?', target_override='month_difference')
+        self.assertEqual(result['status'], 'needs_evidence'); self.assertEqual(result['intent']['scope'], 'compare')
+        self.assertTrue(result['resolver']['semantic_intent_accepted']); self.assertEqual(result['claims'], [])
+        self.assertEqual(workflow_chat.period_anchor(connection(),self.dashboard,'new-turn',self.state), result)
+        self.setUp()
+        result, _, _, _ = self.run_resolve('전월보다 얼마나 올랐어?', target_override='prior_month')
+        self.assertEqual(result['status'], 'needs_evidence'); self.assertFalse(result['resolver']['semantic_intent_accepted'])
+        result, _, _, _ = self.run_resolve('지난달 단위원가는?', target_override='month_difference')
+        self.assertEqual(result['status'], 'ambiguous'); self.assertFalse(result['resolver']['semantic_intent_accepted'])
+        result, _, _, _ = self.run_resolve('지난달 단위원가는?', target_override='prior_month')
+        self.assertEqual(result['status'], 'resolved'); self.assertEqual(result['selected'], ['jan'])
+        other = deepcopy(self.records[1]); other['id'] = 'other-product-jan'
+        other['scope']['filters'][0]['values'] = ['Other']
+        self.records.append(other); self.parents.append(self.parent('other-product-parent',other))
+        result, _, _, _ = self.run_resolve('지난달 단위원가는?', target_override='prior_month')
+        self.assertEqual(result['status'], 'resolved'); self.assertEqual(result['selected'], ['jan'])
+
+    def test_semantic_source_readiness_stale_tie_and_wrong_binding_are_server_decisions(self):
+        for change in ('stale','tie','owner','source','unit'):
+            self.setUp()
+            if change == 'stale': self.records[0]['eligibility']['within_ttl'] = False
+            if change == 'owner': self.records[0]['owner']['session_id'] = 'foreign'
+            if change == 'source': self.records[0]['owner']['source_id'] = 'foreign'
+            if change == 'unit': self.records[0]['scope']['metrics'][0]['unit'] = 'foreign'
+            if change == 'tie':
+                other = deepcopy(self.records[0]); other['id'] = 'independent'; other['origin']['chart_id'] = 3
+                self.dashboard.binding['position']['other'] = {'parents':['TAB-profit'],'meta':{'chartId':3,'sliceName':'Other'}}
+                self.records.append(other)
+            self.parents = []
+            result, _, _, _ = self.run_resolve('unit cost?', scope='current')
+            self.assertEqual(result['status'], 'ambiguous' if change == 'tie' else 'needs_evidence', change)
+            self.assertEqual(result['claims'], []); self.assertTrue(result['resolver']['semantic_intent_accepted'])
+
+    def test_semantic_exact_older_parent_and_hash_or_permission_race(self):
+        older = self.parent('older', self.records[1]); newer = self.parent('newer', self.records[1])
+        self.parents = [older,newer]
+        with patch.object(resolver,'uuid4',return_value='fixed-parent-salt'):
+            context = self.context('earlier unit cost?')
+            ref = next(ref for ref,p in context['parents'].items() if p['turn_id']=='older')
+            result, _, _, _ = self.run_resolve('earlier unit cost?', target_override='previous:'+ref)
+        self.assertEqual(result['status'], 'resolved'); self.assertEqual(result['parent_turn_id'], 'older')
+        self.setUp()
+        result, _, _, _ = self.run_resolve('unit cost?', scope='current', mutate=lambda: self.records[0]['result']['rows'][0].update(unit_cost='999'), expect_create=True)
+        self.assertEqual(result['status'], 'failed')
+        self.setUp()
+        result, _, _, _ = self.run_resolve('unit cost?', scope='current', mutate=lambda:self.parents[0]['intent'].update(operation='months'), expect_create=True)
+        self.assertEqual(result['status'], 'failed')
+
+    def test_semantic_native_contract_is_validated_again_even_when_provider_ignores_it(self):
+        context = self.context('unit cost?'); contract = resolver.semantic_intent.contract(context,self.state,self.dashboard.kind)
+        tag = contract['public']['catalog_ref']
+        for address in ('category_revenue.value/current','unit_cost.value/previous:t0000000000','unit_cost.value/current:bad',
+                        'unit_cost.value/unknown','unknown.value/current','unit_cost.unknown/current'):
+            with self.assertRaises(ValueError):
+                resolver.semantic_intent.decode(json.dumps({'status':'resolved','plan_ref':tag+'/'+address}), contract)
+        for raw in ('{"status":"ambiguous","plan_ref":"notempty"}', '{"status":"resolved","plan_ref":"","metric":"unit_cost"}',
+                    '{"status":"needs_evidence","plan_ref":""}', '{"status":"resolved","status":"ambiguous","plan_ref":""}'):
+            with self.assertRaises(ValueError): resolver.semantic_intent.decode(raw, contract)
+
+    def test_semantic_public_data_is_only_meaning_and_opaque_current_or_parent_targets(self):
+        from jsonschema import Draft202012Validator
+        self.records[0]['result']['rows'][0]['private'] = 'PRIVATE-RESULT-CANARY'
+        self.parents[0]['message'] = 'PRIVATE-PARENT-TEXT-CANARY'
+        self.records[0]['owner']['source_host'] = 'PRIVATE-HOST-CANARY'
+        context = self.context('Synthetic unit cost?')
+        contract = resolver.semantic_intent.contract(context,self.state,self.dashboard.kind)
+        body = resolver.semantic_intent.payload(contract,'twinbi-local')
+        Draft202012Validator.check_schema(body['json_schema'])
+        text = json.dumps(body)
+        for canary in ('PRIVATE-RESULT-CANARY','PRIVATE-PARENT-TEXT-CANARY','PRIVATE-HOST-CANARY','Synthetic','2026-02-01'):
+            self.assertNotIn(canary,text)
+        self.assertNotIn('candidates',contract['public']); self.assertNotIn('availability',json.dumps(contract['public']))
+        self.assertEqual((body['max_tokens'],body['reasoning_effort'],body['reasoning_budget_tokens']),(512,'low',64))
+        before = deepcopy(body)
+        with self.assertRaises(ValueError): resolver.semantic_intent.payload(contract,'twinbi-local',len(aer.encoded(body).encode())-1)
+        self.assertEqual(body,before)
+        self.assertEqual([m['id'] for m in contract['public']['metrics']],list(resolver.METRIC_DOMAINS['cost']))
+
+    def test_actual_failure_rejected_through_create_and_normal_period_anchor(self):
+        result, connection, selection, sql = self.run_resolve('전월보다 얼마나 올랐어?')
+        self.assertEqual(result['status'], 'needs_evidence')
+        self.assertEqual(result['resolver']['model_plan_selection'], selection)
+        self.assertEqual(result['resolver']['catalog_decision']['scope'], 'previous')
+        self.assertFalse(result['resolver']['model_selection_accepted'])
+        self.assertEqual(result['claims'], []); self.assertEqual(result['cards'], []); self.assertEqual(result['selected'], [])
+        self.assertEqual(result['resolver']['calendar_scope_guard']['requested_month'], '2026-01-01')
+        self.assertEqual(workflow_chat.period_anchor(connection(), self.dashboard, 'new-turn', self.state), result)
+        self.assertTrue(all('mcp_' not in q and 'workflow_' not in q for q in sql))
+
+    def test_valid_January_scalar_preserves_older_parent_and_frozen_source(self):
+        for question in ('지난 달 단위원가는?', "What was the previous month's unit cost?"):
+            result, _, _, _ = self.run_resolve(question, ('jan',))
+            self.assertEqual(result['status'], 'resolved')
+            self.assertEqual(result['selected'], ['jan']); self.assertEqual(result['parent_turn_id'], 'jan-parent')
+            self.assertTrue(result['resolver']['model_selection_accepted'])
+
+    def test_calendar_delta_needs_approved_workflow_even_with_two_month_refs(self):
+        for question in ('전월 대비 차이는?', 'How much more than last month?', 'How much did it rise from the previous month?'):
+            self.assertEqual(self.guard(question, ('jan',))['decision'], 'needs_evidence')
+        result, _, _, _ = self.run_resolve('Compare with last month', ('feb', 'jan'), scope='compare')
+        self.assertEqual(result['status'], 'needs_evidence'); self.assertEqual(result['claims'], [])
+
+    def test_previous_answer_February_is_not_the_previous_calendar_month(self):
+        self.assertEqual(self.guard('전월 단위원가는?')['reason'], 'calendar_evidence_period_mismatch')
+        self.assertEqual(self.guard('Last month revenue?', metric='revenue')['decision'], 'needs_evidence')
+
+    def test_noncalendar_conversation_and_lexical_compounds_unchanged(self):
+        for question in ('아까 A와 비교하면?', '이전 지역 결과도 보여줘', '여기는?', '전월세 매출은?', '지난 달력은?'):
+            self.assertIsNone(self.guard(question), question)
+
+    def test_negation_missing_and_multi_month_anchor_never_select_a_value(self):
+        for question in ('전월 말고 이번달', 'not last month', 'previous month instead'):
+            self.assertEqual(self.guard(question)['decision'], 'ambiguous')
+        self.state['filters'][1]['values'] = ['2026-01-01', '2026-02-01']
+        self.assertEqual(self.guard('전월은?')['decision'], 'ambiguous')
+        self.state['filters'] = self.state['filters'][:1]
+        self.assertEqual(self.guard('last month?')['decision'], 'ambiguous')
+        self.setUp(); self.state['filters'][1]['values'] = ['0001-01-01']
+        self.assertEqual(self.guard('last month?')['decision'], 'ambiguous')
+
+    def test_existing_metric_conflict_and_nonresolved_decisions_are_not_filled(self):
+        result, _, _, _ = self.run_resolve('last month revenue?', ('jan',))
+        self.assertEqual(result['status'], 'ambiguous'); self.assertEqual(result['claims'], [])
+        context = self.context('last month?')
+        for status in ('ambiguous', 'needs_evidence', 'unsupported'):
+            self.assertIsNone(resolver.calendar_scope_guard('last month?', self.state,
+                {**self.proposal(context), 'status': status}, context, self.dashboard))
+
+    def test_prior_year_rollover_and_normal_workflow_January_scalar(self):
+        self.state['filters'][1]['values'] = ['2026-01-01']
+        self.records[1]['scope']['filters'][1]['values'] = ['2025-12-01']
+        self.records[1]['origin'] = {'kind': 'workflow', 'run_kind': 'graph_node', 'tool_name': 'cost.invoiced_product_cost_summary'}
+        self.parents[1] = self.parent('jan-parent', self.records[1])
+        result, _, _, _ = self.run_resolve('previous month unit cost?', ('jan',))
+        self.assertEqual(result['status'], 'resolved')
+        self.assertEqual(result['resolver']['calendar_scope_guard']['requested_month'], '2025-12-01')
+
+    def test_foreign_source_wrong_target_multi_period_or_metric_incompatible_rejected(self):
+        for change in ('source', 'dataset', 'product', 'period', 'operator', 'missing_operator', 'metric'):
+            self.setUp(); record = self.records[1]
+            if change in ('source', 'dataset'): record['owner'][change + '_id'] = 'foreign'
+            if change == 'product': record['scope']['filters'][0]['values'] = ['Other']
+            if change == 'period': record['scope']['filters'][1]['values'].append('2026-02-01')
+            if change == 'operator': record['scope']['filters'][1]['operator'] = 'NOT IN'
+            if change == 'missing_operator': record['scope']['filters'][1].pop('operator')
+            if change == 'metric': record['scope']['metrics'] = aer.metric_specs(['매출 (KRW)'])
+            self.assertEqual(self.guard('last month unit cost?', ('jan',))['decision'], 'needs_evidence', change)
+
+    def test_raw_calendar_date_validation_does_not_use_sanitized_model_question(self):
+        context = self.context('지난달 2026-01-01 단위원가는?')
+        self.assertNotIn('2026-01-01', context['public']['question'])
+        self.assertEqual(resolver.calendar_scope_guard('지난달 2026-02-01 단위원가는?', self.state,
+            self.proposal(context, ('jan',)), context, self.dashboard)['decision'], 'ambiguous')
+
+    def test_payload_builders_and_all_preserved_question_wire_bytes_unchanged(self):
+        base = ROOT.parent / 'twinbi-source-domain-metrics-1124/runtime/api/context_resolver.py'
+        names = ('compact_candidates', 'native_pattern', 'catalog_ref', 'decode_plan')
+        def definitions(path):
+            return {n.name: ast.dump(n, include_attributes=False) for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name in names}
+        self.assertEqual(definitions(base), definitions(ROOT / 'runtime/api/context_resolver.py'))
+        # The new optional comparison metadata changes payload(), not the calendar guard.
+        old_payload = next(n for n in ast.parse(base.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == 'payload')
+        namespace = dict(vars(resolver))
+        exec(compile(ast.Module(body=[old_payload], type_ignores=[]), str(base), 'exec'), namespace)
+        for question in ('이 상품의 이익은?', '마진율은?', '이 상품도 같은 지표로 보여줘', '아까 A와 비교하면?',
+            '지금 상품의 단위원가는?', '전월보다 얼마나 올랐어?', '여기는?', '이전 지역 결과도 보여줘'):
+            context = self.context(question); before = resolver.payload(context, 'twinbi-local')
+            self.assertEqual(before, namespace['payload'](context, 'twinbi-local'))
+            resolver.calendar_scope_guard(question, self.state, self.proposal(context), context, self.dashboard)
+            self.assertEqual(resolver.payload(context, 'twinbi-local'), before)
+
+
+if __name__ == '__main__':
+    with patch('psycopg.connect', deny), patch('psycopg2.connect', deny):
+        result = unittest.main(verbosity=2, exit=False).result
+    print(json.dumps({'offline_tests': result.testsRun, 'passed': result.wasSuccessful(), 'IO_attempts': IO_ATTEMPTS}))
+    raise SystemExit(0 if result.wasSuccessful() and not IO_ATTEMPTS else 1)

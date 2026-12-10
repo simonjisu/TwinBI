@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# --serve keeps this invocation's isolated, loopback-only ERP open for a human UI check.
+SERVE=false
+if [[ "$#" == 1 && "$1" == --serve ]]; then SERVE=true
+elif (( $# )); then echo "Usage: ./scripts/validate-odoo19-community-cost-v1 [--serve]" >&2; exit 64; fi
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ODOO_IMAGE="odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd"
+POSTGRES_IMAGE="postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
+GATEWAY_IMAGE="nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284"
+RUN_ID="$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')"
+NETWORK_NAME="twinbi-e1-${RUN_ID}"
+DATABASE_CONTAINER="twinbi-e1-db-${RUN_ID}"
+ODOO_CONTAINER="twinbi-e1-odoo-${RUN_ID}"
+GATEWAY_CONTAINER="twinbi-e1-web-${RUN_ID}"
+UI_NETWORK="twinbi-e1-ui-${RUN_ID}"
+ODOO_VOLUME="twinbi-e1-data-${RUN_ID}"
+SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/twinbi-e1.XXXXXX")"
+FIXTURE_PASSWORD="$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')"
+cleanup() {
+    docker rm --force "${GATEWAY_CONTAINER}" "${ODOO_CONTAINER}" "${DATABASE_CONTAINER}" >/dev/null 2>&1 || true
+    docker network rm "${UI_NETWORK}" "${NETWORK_NAME}" >/dev/null 2>&1 || true
+    docker volume rm "${ODOO_VOLUME}" >/dev/null 2>&1 || true
+    rm -f -- "${SCRATCH_DIR}/init.log" "${SCRATCH_DIR}/seed.log" "${SCRATCH_DIR}/verify.log" "${SCRATCH_DIR}/ui-password"
+    rmdir -- "${SCRATCH_DIR}" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Generate the test-only credential without printing it or putting it in source control.
+umask 077
+od -An -N 32 -tx1 /dev/urandom | tr -d ' \n' >"${SCRATCH_DIR}/ui-password"
+docker network create --internal "${NETWORK_NAME}" >/dev/null
+docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
+    --opt o=rw,noexec,nosuid,nodev,size=256m,uid=100,gid=101,mode=0700 "${ODOO_VOLUME}" >/dev/null
+docker run --detach --name "${DATABASE_CONTAINER}" --network "${NETWORK_NAME}" --network-alias db \
+    --memory 1g --cpus 2 --pids-limit 256 \
+    --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=768m \
+    --mount "type=volume,source=${ODOO_VOLUME},target=/e1-filestore,readonly,volume-nocopy" \
+    --env POSTGRES_USER=odoo --env "POSTGRES_PASSWORD=${FIXTURE_PASSWORD}" "${POSTGRES_IMAGE}" >/dev/null
+ready=false
+for _ in {1..30}; do
+    if docker exec "${DATABASE_CONTAINER}" pg_isready --username odoo >/dev/null 2>&1; then ready=true; break; fi
+    sleep 1
+done
+[[ "${ready}" == true ]] || { echo "Disposable PostgreSQL did not become ready" >&2; exit 1; }
+odoo_args=(--rm --name "${ODOO_CONTAINER}" --network "${NETWORK_NAME}"
+    --memory 2g --cpus 2 --pids-limit 256 --cap-drop ALL --security-opt no-new-privileges:true
+    --env HOST=db --env USER=odoo --env "PASSWORD=${FIXTURE_PASSWORD}"
+    --mount "type=volume,source=${ODOO_VOLUME},target=/var/lib/odoo,volume-nocopy")
+echo "E1: initialize pinned Odoo Community in an isolated disposable database"
+if ! docker run "${odoo_args[@]}" "${ODOO_IMAGE}" \
+    --database=twinbi_odoo19_community_cost_v1 --init=sale_management,purchase_stock,sale_stock,l10n_kr \
+    --without-demo=True --stop-after-init --no-http --max-cron-threads=0 >"${SCRATCH_DIR}/init.log" 2>&1; then
+    tail -60 "${SCRATCH_DIR}/init.log" >&2; exit 1
+fi
+echo "E1: generate and commit fixed-date normal business transactions"
+if ! docker run --interactive "${odoo_args[@]}" --env TWINBI_ODOO_COST_SANDBOX=1 \
+    --env "TWINBI_ODOO_COST_ADMIN_PASSWORD=$(<"${SCRATCH_DIR}/ui-password")" "${ODOO_IMAGE}" odoo shell \
+    --database=twinbi_odoo19_community_cost_v1 --no-http --max-cron-threads=0 \
+    <"${ROOT_DIR}/validation/odoo19_community_cost_v1/seed.py" >"${SCRATCH_DIR}/seed.log" 2>&1; then
+    tail -80 "${SCRATCH_DIR}/seed.log" >&2; exit 1
+fi
+grep '^E1_' "${SCRATCH_DIR}/seed.log"
+echo "E1: read committed records through a new connection and compare independent W0 oracle"
+if ! docker run --interactive "${odoo_args[@]}" \
+    --mount "type=bind,src=${ROOT_DIR}/validation/odoo19_community_cost_v1,dst=/fixture,readonly" \
+    --mount "type=bind,src=${ROOT_DIR}/validation/cost_workflows_v1,dst=/oracle,readonly" \
+    "${ODOO_IMAGE}" odoo shell --database=twinbi_odoo19_community_cost_v1 --no-http --max-cron-threads=0 \
+    <"${ROOT_DIR}/validation/odoo19_community_cost_v1/verify.py" >"${SCRATCH_DIR}/verify.log" 2>&1; then
+    tail -80 "${SCRATCH_DIR}/verify.log" >&2; exit 1
+fi
+grep '^E1_' "${SCRATCH_DIR}/verify.log"
+grep -q '^E1_RESULT: PASS$' "${SCRATCH_DIR}/verify.log"
+echo "E1: idempotent seed, normal March append after future negatives, and append retry"
+for action in seed append_march append_march; do
+    if ! docker run --interactive "${odoo_args[@]}" --env TWINBI_ODOO_COST_SANDBOX=1 \
+        --env "TWINBI_ODOO_COST_ACTION=${action}" "${ODOO_IMAGE}" odoo shell \
+        --database=twinbi_odoo19_community_cost_v1 --no-http --max-cron-threads=0 \
+        <"${ROOT_DIR}/validation/odoo19_community_cost_v1/seed.py" >"${SCRATCH_DIR}/seed.log" 2>&1; then
+        tail -60 "${SCRATCH_DIR}/seed.log" >&2; exit 1
+    fi
+    grep '^E1_' "${SCRATCH_DIR}/seed.log"
+done
+if ! docker run --interactive "${odoo_args[@]}" --env TWINBI_E1_VERIFY_MARCH=1 \
+    --mount "type=bind,src=${ROOT_DIR}/validation/odoo19_community_cost_v1,dst=/fixture,readonly" \
+    --mount "type=bind,src=${ROOT_DIR}/validation/cost_workflows_v1,dst=/oracle,readonly" \
+    "${ODOO_IMAGE}" odoo shell --database=twinbi_odoo19_community_cost_v1 --no-http --max-cron-threads=0 \
+    <"${ROOT_DIR}/validation/odoo19_community_cost_v1/verify.py" >"${SCRATCH_DIR}/verify.log" 2>&1; then
+    tail -80 "${SCRATCH_DIR}/verify.log" >&2; exit 1
+fi
+grep -E '^E1_(SIGNATURE|MONTHLY|RESULT):' "${SCRATCH_DIR}/verify.log"
+echo "E1: authenticate a new ERP web session and re-read a real invoice form"
+docker run --detach "${odoo_args[@]}" --network-alias e1-erp \
+    --env TWINBI_ODOO_COST_SANDBOX=1 \
+    --mount "type=bind,src=${ROOT_DIR}/validation/odoo19_community_cost_v1,dst=/fixture,readonly" \
+    --entrypoint python3 "${ODOO_IMAGE}" /fixture/serve.py >/dev/null
+# Docker 28 does not publish ports from an internal-only bridge. The small
+# credential-free gateway is the sole dual-network process; ERP/DB keep no egress.
+docker network create "${UI_NETWORK}" >/dev/null
+docker run --detach --name "${GATEWAY_CONTAINER}" \
+    --network "${UI_NETWORK}" --network "${NETWORK_NAME}" --publish 127.0.0.1::8080 \
+    --user 101:101 --memory 128m --cpus 1 --pids-limit 32 --cap-drop ALL --read-only \
+    --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m \
+    --mount "type=bind,src=${ROOT_DIR}/validation/odoo19_community_cost_v1/nginx.conf,dst=/etc/nginx/nginx.conf,readonly" \
+    --entrypoint nginx "${GATEWAY_IMAGE}" -g 'daemon off;' >/dev/null
+if ! UI_ADDRESS="$(docker port "${GATEWAY_CONTAINER}" 8080/tcp)"; then
+    docker logs "${GATEWAY_CONTAINER}" >&2; exit 1
+fi
+python3 "${ROOT_DIR}/validation/odoo19_community_cost_v1/web_verify.py" "http://${UI_ADDRESS}" "${SCRATCH_DIR}/ui-password"
+if [[ "${SERVE}" == true ]]; then
+    echo "E1_UI_URL: http://${UI_ADDRESS}/web/login"
+    echo "E1_UI_LOGIN: twinbi_sandbox_admin"
+    echo "E1_UI_PASSWORD_FILE: ${SCRATCH_DIR}/ui-password (0600; test-only; removed on exit)"
+    echo "E1: press Ctrl-C to remove this invocation's sandbox"
+    while true; do sleep 10; done
+fi

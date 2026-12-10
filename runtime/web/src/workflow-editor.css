@@ -1,0 +1,369 @@
+main.workflow-shell {
+  max-width: 1560px;
+}
+.workflow-shell > header h1 {
+  font-size: 1.7rem;
+}
+.workflow-live-context {
+  margin: 12px 0;
+  font-size: 0.934rem;
+}
+.workflow-live-context summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+.workflow-editor {
+  display: grid;
+  gap: 18px;
+  margin-top: 24px;
+  min-width: 0;
+  font-size: 1.067rem;
+}
+.workflow-editor h2 {
+  font-size: 19px;
+  margin: 0 0 10px;
+}
+.workflow-editor h3 {
+  font-size: 15px;
+  margin: 14px 0 7px;
+  overflow-wrap: anywhere;
+}
+.workflow-editor p {
+  margin: 7px 0;
+  font-size: 0.934rem;
+}
+.workflow-editor code,
+.workflow-editor small {
+  overflow-wrap: anywhere;
+}
+.workflow-editor code {
+  font-size: 12px;
+}
+.workflow-editor label {
+  display: grid;
+  gap: 5px;
+  font-size: 0.934rem;
+  font-weight: 650;
+  min-width: 0;
+  margin: 9px 0;
+}
+.workflow-editor input,
+.workflow-editor select {
+  width: 100%;
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid #c8d0df;
+  border-radius: 6px;
+  background: white;
+  color: #172033;
+  font: inherit;
+}
+.workflow-editor button {
+  border: 1px solid #c8d0df;
+  padding: 9px 12px;
+  background: #fff;
+  color: #253785;
+  border-radius: 6px;
+  font-weight: 650;
+  white-space: normal;
+  cursor: pointer;
+}
+.workflow-editor button:hover:not(:disabled) {
+  background: #edf0ff;
+}
+.workflow-editor button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.workflow-editor button[aria-pressed="true"] {
+  background: #e8edff;
+  border-color: #3346c8;
+}
+.workflow-editor :focus-visible {
+  outline: 3px solid #526ee3;
+  outline-offset: 2px;
+}
+.workflow-editor summary {
+  cursor: pointer;
+  font-weight: 650;
+  font-size: 0.934rem;
+  padding: 7px 0;
+}
+.workflow-editor pre {
+  max-height: 380px;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #f2f4f8;
+  padding: 12px;
+  border-radius: 6px;
+}
+.wf-panel {
+  padding: 18px;
+  background: white;
+  border: 1px solid #d5ddeb;
+  border-radius: 10px;
+  min-width: 0;
+}
+.wf-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.wf-toolbar label {
+  flex: 1 1 260px;
+}
+.wf-toolbar strong {
+  font-size: 13px;
+}
+.wf-row,
+.wf-actions,
+.wf-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  margin: 8px 0;
+}
+.wf-row > label {
+  flex: 1 1 160px;
+}
+.wf-row > button {
+  margin-bottom: 9px;
+}
+.wf-editing {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  display: grid;
+  gap: 18px;
+}
+.wf-workbench {
+  display: grid;
+  grid-template-columns: minmax(230px, 0.8fr) minmax(350px, 1.5fr) minmax(
+      270px,
+      1fr
+    );
+  gap: 14px;
+  align-items: start;
+}
+.wf-function {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid #dbe0ea;
+}
+.wf-function > small {
+  color: #69758e;
+}
+.wf-function > button {
+  width: 100%;
+}
+.wf-canvas {
+  height: 470px;
+  width: 100%;
+  border: 1px solid #dbe0ea;
+  background: #fafbfd;
+  margin: 18px 0;
+}
+.wf-node {
+  width: 205px;
+  padding: 14px 12px 19px;
+  border: 1px solid #c4cde0;
+  border-radius: 9px;
+  background: white;
+  box-shadow: 0 2px 6px #20315412;
+}
+.wf-node.selected {
+  border: 2px solid #3346c8;
+}
+.wf-node strong,
+.wf-node span,
+.wf-node small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.wf-node strong {
+  font-size: 0.934rem;
+  margin: 4px 0;
+}
+.wf-node small,
+.wf-node span {
+  font-size: 0.8rem;
+}
+.wf-handle-label {
+  position: absolute;
+  top: -18px;
+  left: -9px;
+  color: #657089;
+}
+.wf-node .react-flow__handle {
+  width: 10px;
+  height: 10px;
+  background: #475bcc;
+}
+.workflow-editor .react-flow__attribution a {
+  padding: 0;
+  background: transparent;
+  color: #637089;
+  font-weight: 400;
+}
+.workflow-editor .react-flow__controls button {
+  padding: 5px;
+  border-radius: 0;
+}
+.wf-node-list {
+  padding-left: 20px;
+}
+.wf-node-list li {
+  margin: 6px 0;
+  display: flex;
+  gap: 6px;
+}
+.wf-node-list li button:first-child {
+  flex: 1;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.wf-value,
+.wf-predicate {
+  min-width: 0;
+  border: 1px solid #dbe1eb;
+  border-radius: 6px;
+  margin: 13px 0;
+  padding: 10px;
+}
+.wf-value legend,
+.wf-predicate legend {
+  font-size: 12px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.wf-predicate .wf-predicate {
+  padding: 7px;
+}
+.wf-hint {
+  font-size: 12px !important;
+}
+.wf-notice,
+.wf-error,
+.wf-warning {
+  padding: 14px;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.wf-notice {
+  background: #eaf3ff;
+}
+.wf-error {
+  color: #a52a22;
+  background: #fff0ec;
+}
+.wf-warning {
+  background: #fff7e5;
+  border: 1px solid #ecd8a5;
+}
+.wf-run-heading {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+}
+.wf-scope {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin: 16px 0;
+}
+.wf-scope > div {
+  display: grid;
+  gap: 7px;
+  padding: 13px;
+  background: #f2f5fa;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.wf-runs p {
+  overflow-wrap: anywhere;
+}
+.wf-run-nodes {
+  padding-left: 24px;
+}
+.wf-run-nodes > li {
+  border-top: 1px solid #dde3ed;
+  padding: 7px 0;
+}
+.wf-result {
+  background: #ecf8f0;
+  border-radius: 8px;
+  padding: 12px;
+  margin: 14px 0;
+}
+.wf-result dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px;
+}
+.wf-result dt {
+  font-size: 12px;
+}
+.wf-result dd {
+  margin: 5px 0 0;
+  font-size: 22px;
+  font-weight: 750;
+  overflow-wrap: anywhere;
+}
+.wf-evidence dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+.wf-evidence dt {
+  color: #69758e;
+  font-size: 0.8rem;
+}
+.wf-evidence dd {
+  margin: 4px 0 0;
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 1200px) {
+  .wf-workbench {
+    grid-template-columns: minmax(220px, 1fr) minmax(320px, 2fr);
+  }
+  .wf-inspector {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 719px) {
+  main.workflow-shell {
+    padding: 20px 12px;
+  }
+  .wf-workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wf-inspector {
+    grid-column: auto;
+  }
+  .wf-canvas {
+    height: 350px;
+  }
+  .wf-scope {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wf-panel {
+    padding: 13px;
+  }
+  .app-nav {
+    flex-wrap: wrap;
+  }
+  .app-nav a {
+    padding: 8px 9px;
+  }
+  .wf-toolbar {
+    gap: 8px;
+  }
+}

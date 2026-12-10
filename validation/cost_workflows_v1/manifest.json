@@ -1,0 +1,14 @@
+{
+  "fixture_version":"cost_workflows_v1",
+  "policy_version":"cost_policy_v1",
+  "postgres_image":"postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685",
+  "meaning":{"company":"한빛상품","currency":"KRW","unit":"ea","cost_basis":"invoice_line_cogs","revenue":"VAT-excluded sales amount","cost":"final allocated cost of goods sold, not purchase price","period":"closed accounting month","target_margin":"0.45","decomposition_order":["volume","mix","unit_cost"],"evidence":"absent: needs_data","zero_cost":"valid only when explicitly zero","egress":"reference contract only; product payload gate must be independently verified in W5a"},
+  "table_order":{"cost_facts":"case_id,row_id","policy_cases":"case_id","egress_facts":"cohort,row_id","egress_requests":"case_id"},
+  "row_counts":{"cost_facts":25,"policy_cases":4,"egress_facts":9,"egress_requests":6},
+  "hashes":{
+    "schema_sha256":"af51cb137d407d46978e81daebe866f7dd09c2bbc0958da67e86abac069fe1df",
+    "content_sha256":"0f45c7698a39b15756f841431e70a8ffe3731964cea941ac0b5c2e58f3a0e78e",
+    "fixture_sha256":"32b217fced281553af4586609bd009c8980cdee7f5ab716b00d973c75bc66a78",
+    "oracle_sha256":"557d658731efcc9599052fdbf3e7f7a99f19dbe807f2fb9a1b760cbe7a46101d"
+  }
+}

@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Offline function checks; no App/SDK, source, model or HTTP execution."""
+import ast
+from copy import deepcopy
+import json
+from pathlib import Path
+import random
+import re
+import socket
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+class Unavailable(Exception):
+    pass
+
+
+def resolver_functions():
+    tree = ast.parse((ROOT / "runtime/api/context_resolver.py").read_text())
+    constants = {"SYSTEM", "COLUMNAR_HELP", "CANDIDATE_ENCODING", "MAX_PAYLOAD_BYTES"}
+    functions = {"columnar_candidates", "compact_candidates", "payload", "current_target_only"}
+    nodes = [node for node in tree.body if
+             isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in constants for t in node.targets)
+             or isinstance(node, ast.FunctionDef) and node.name in functions]
+    env = {"deepcopy": deepcopy, "json": json, "re": re, "aer": SimpleNamespace(encoded=encoded),
+           "AgentUnavailable": Unavailable,
+           "plan_catalog": lambda context: context["catalog"],
+           "native_pattern": lambda context: context["pattern"]}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "resolver-functions", "exec"), env)
+    return env
+
+
+def restore(public):
+    result = deepcopy(public)
+    codec = result.pop("candidate_encoding", None)
+    if codec is None:
+        return result
+    candidates = []
+    for index, row in enumerate(result["candidates"]):
+        order = codec.get("row_columns", [list(range(len(codec["columns"])))] * len(result["candidates"]))[index]
+        values = iter(row)
+        candidates.append({codec["columns"][column]: deepcopy(codec["shared"][str(column)])
+                           if str(column) in codec["shared"] else next(values) for column in order})
+    result["candidates"] = candidates
+    return result
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.env = resolver_functions()
+
+    def context(self, count=3):
+        rows = [{"ref": f"c{i:010x}", "availability": "current" if i == 0 else "history",
+                 "metrics": ["category_revenue"], "active_tab": i == 0, "linked": False,
+                 "nested": [True, 1, 1.0, None, {"text": "임의 문자열"}]} for i in range(count)]
+        return {"public": {"candidates": rows, "current_scope_refs": ["s1111111111"],
+                           "latest_distinct_history_scope_ref": "s2222222222",
+                           "latest_allowed_intent": {"metric": "category_revenue", "operation": "rank"},
+                           "recent": [{"turn_ref": "t1111111111", "intent": {"scope": "current"}}],
+                           "question": "untrusted arbitrary input"},
+                "catalog": {"opaque": {"targets": [r["ref"] for r in rows]}},
+                "pattern": "^opaque/native-pattern-preserved$"}
+
+    def test_lossless_values_order_missing_null_and_extra_candidates(self):
+        rng = random.Random(2123)
+        for count in (0, 1, 2, 5, 20, 103):
+            context = self.context(count)
+            rng.shuffle(context["public"]["candidates"])
+            for i, row in enumerate(context["public"]["candidates"]):
+                row["ref"] = f"c{rng.getrandbits(40):010x}"
+                if i % 2:
+                    row["missing_or_null"] = None
+                row["nested"].append({"random": rng.randrange(10000), "string": "\\\"\n한글"})
+            before = deepcopy(context)
+            body = self.env["payload"](context, "twinbi-local")
+            decoded = restore(json.loads(body["messages"][1]["content"]))
+            self.assertEqual(decoded["candidates"], context["public"]["candidates"])
+            self.assertEqual(list(decoded)[-1], "question")
+            self.assertEqual(decoded["recent"], context["public"]["recent"])
+            self.assertEqual(decoded["plan_catalog"], context["catalog"])
+            self.assertEqual(context, before)
+
+    def test_exact_native_profile_preserved_except_reasoning_budget(self):
+        for count in (0, 1, 2, 20):
+            context = self.context(count)
+            for question in ("", "ambiguous unknown concept", "CURRENT THEN PREVIOUS", "임의 질문"):
+                context["public"]["question"] = question
+                body = self.env["payload"](context, "twinbi-local")
+                self.assertEqual(body["reasoning_budget_tokens"], 64)
+                self.assertEqual(body["max_tokens"], 512)
+                self.assertEqual(body["reasoning_effort"], "low")
+                self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+                self.assertEqual(body["response_format"], {"type": "json_object"})
+                branches = body["json_schema"]["oneOf"]
+                self.assertEqual(branches[0]["properties"]["plan_ref"]["pattern"], context["pattern"])
+                for branch in branches:
+                    self.assertFalse(branch["additionalProperties"])
+                    self.assertEqual(branch["required"], ["status", "plan_ref"])
+                self.assertEqual((body["temperature"], body["seed"], body["stream"]), (0, 0, False))
+
+    def test_long_history_and_question_still_fail_closed_at_32k(self):
+        context = self.context()
+        body = self.env["payload"](context, "twinbi-local")
+        self.assertLess(len(encoded(body).encode()), 32768)
+        for key in ("recent", "question"):
+            huge = deepcopy(context)
+            huge["public"][key] = ([{"arbitrary": "x" * 32769}] if key == "recent" else "x" * 32769)
+            with self.assertRaisesRegex(Unavailable, "resolver_context_too_large"):
+                self.env["payload"](huge, "twinbi-local")
+            self.assertEqual(context["public"]["recent"], [{"turn_ref": "t1111111111", "intent": {"scope": "current"}}])
+
+    def test_state_off_masking_is_preserved(self):
+        context = self.context()
+        body = self.env["payload"](context, "twinbi-local", state_on=False)
+        decoded = restore(json.loads(body["messages"][1]["content"]))
+        for key in ("current_scope_refs", "current_candidate_refs", "latest_distinct_history_scope_ref"):
+            self.assertNotIn(key, decoded)
+        for row in decoded["candidates"]:
+            self.assertFalse({"availability", "active_tab", "linked"} & set(row))
+        self.assertNotIn("scope", decoded["recent"][0]["intent"])
+        self.assertIn("scope", context["public"]["recent"][0]["intent"])
+
+    def test_inheritance_facts_do_not_preselect_meaning_or_current_target(self):
+        for current_count in (0, 1, 2):
+            for intent in (None, {"metric": "category_cost", "operation": "rank"},
+                           {"metric": "category_profit", "operation": "table"}):
+                context = self.context()
+                for index, row in enumerate(context["public"]["candidates"]):
+                    row["availability"] = "current" if index < current_count else "history"
+                context["public"]["latest_allowed_intent"] = deepcopy(intent)
+                before = deepcopy(context)
+                reference_schema = None
+                for question in ("unknown meaning", "explicit other metric", "earlier result", "compare sources"):
+                    context["public"]["question"] = question
+                    body = self.env["payload"](context, "twinbi-local")
+                    public = restore(json.loads(body["messages"][1]["content"]))
+                    self.assertEqual(public["latest_allowed_intent"], intent)
+                    self.assertEqual(public["recent"], before["public"]["recent"])
+                    self.assertEqual(public["candidates"], before["public"]["candidates"])
+                    self.assertEqual(public["current_candidate_refs"],
+                                     [r["ref"] for r in before["public"]["candidates"][:current_count]])
+                    self.assertEqual(public["question"], question)
+                    if reference_schema is not None:
+                        self.assertEqual(body["json_schema"], reference_schema)
+                    reference_schema = body["json_schema"]
+
+
+if __name__ == "__main__":
+    with patch.object(socket, "socket", side_effect=AssertionError("network forbidden")), \
+         patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")):
+        unittest.main(verbosity=2)

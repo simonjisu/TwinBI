@@ -1,0 +1,41 @@
+{
+  "monthly": {
+    "A/2026-01": {"quantity":"100","revenue":"18000","cost":"10000","unit_cost":"100","gross_profit":"8000"},
+    "A/2026-02": {"quantity":"80","revenue":"16000","cost":"9600","unit_cost":"120","gross_profit":"6400"},
+    "B/2026-01": {"quantity":"50","revenue":"15000","cost":"10000","unit_cost":"200","gross_profit":"5000"},
+    "B/2026-02": {"quantity":"70","revenue":"21000","cost":"14700","unit_cost":"210","gross_profit":"6300"}
+  },
+  "easy": {"gross_profit":"6400","margin":"0.4","target":"0.45","margin_gap_pp":"5","target_profit":"7200","profit_shortfall":"800","unit_cost":"120","unweighted_unit_cost":"110","decision":"below_target","cause":"needs_data"},
+  "medium": {"cost_change":"-400","cost_change_pct":"-4","unit_cost_change":"20","unit_cost_change_pct":"20","quantity_before":"100","quantity_after":"80","volume_effect":"-2000","unit_cost_effect":"1600","effect_sum":"-400","cause":"needs_data"},
+  "hard": {"quantity_before":"150","quantity_after":"150","cost_before":"20000","cost_after":"24300","cost_change":"4300","revenue_before":"33000","revenue_after":"37000","revenue_change":"4000","profit_before":"13000","profit_after":"12700","profit_change":"-300","volume_effect":"0","mix_effect":"2000","unit_cost_effect":"2300","A_unit_cost_effect":"1600","B_unit_cost_effect":"700","effect_sum":"4300","what_if_cost":"22700","what_if_profit":"14300","what_if_cost_change":"-1600","what_if_kind":"assumption","cause":"needs_data"},
+  "cases": {
+    "actual_zero":{"status":"ok","cost":"0","margin":"1","unit_cost":"0"},
+    "null_cost":{"status":"needs_data","reason":"missing_cost"},
+    "zero_revenue":{"status":"partial","margin":null,"unit_cost":"10"},
+    "zero_quantity":{"status":"partial","margin":"0.8","unit_cost":null},
+    "return":{"status":"unsupported","reason":"return"},
+    "unclosed":{"status":"needs_input","reason":"period_unclosed"},
+    "missing_period":{"status":"needs_input","reason":"missing_period"},
+    "unit_mismatch":{"status":"needs_input","reason":"unit_mismatch"},
+    "currency_mismatch":{"status":"needs_input","reason":"currency_mismatch"},
+    "basis_mismatch":{"status":"needs_input","reason":"cost_basis_mismatch"},
+    "company_mismatch":{"status":"needs_input","reason":"company_mismatch"},
+    "new_product":{"status":"needs_input","reason":"product_set_changed"},
+    "zero_baseline":{"status":"partial","cost_change_pct":null,"unit_cost_change_pct":null}
+  },
+  "policy": {
+    "approved":{"target_status":"ok","comparison_status":"ok","cause":"needs_data","target":"0.45","authority":"published"},
+    "missing_target":{"target_status":"needs_input","comparison_status":"ok","cause":"needs_data","target":null,"authority":"published"},
+    "missing_comparison":{"target_status":"ok","comparison_status":"needs_input","cause":"needs_data","target":"0.45","authority":"published"},
+    "chat_target":{"target_status":"assumption","comparison_status":"ok","cause":"needs_data","target":"0.5","authority":"chat_assumption"}
+  },
+  "egress": {
+    "four_rows":{"status":"denied","reason":"small_cohort","contributing_rows":4,"payload":null},
+    "five_rows":{"status":"allowed","contributing_rows":5,"payload":{"revenue":"199","contributing_rows":5}},
+    "default_deny":{"status":"denied","reason":"not_allowlisted","contributing_rows":5,"payload":null},
+    "identifier":{"status":"denied","reason":"identifier","contributing_rows":5,"payload":null},
+    "sensitive":{"status":"denied","reason":"sensitive","contributing_rows":5,"payload":null},
+    "derived_small":{"status":"denied","reason":"small_cohort","contributing_rows":2,"payload":null},
+    "arithmetic_A_feb":{"status":"denied","reason":"small_cohort","contributing_rows":2,"payload":null}
+  }
+}

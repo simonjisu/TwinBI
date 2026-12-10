@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Offline component/call-path checks. Fake metadata is NOT PostgreSQL/MCP E2E."""
+import ast
+from contextlib import ExitStack, asynccontextmanager
+from copy import deepcopy
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import socket
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import AsyncMock, patch
+from uuid import UUID, uuid4
+
+API = Path(__file__).resolve().parents[1] / 'runtime/api'
+sys.path.insert(0, str(API))
+
+libpq_path = os.environ.get("DYLD_LIBRARY_PATH")
+os.environ.clear()
+if libpq_path: os.environ["DYLD_LIBRARY_PATH"] = libpq_path
+os.environ.update(DB_PASSWORD="fixture-not-a-real-credential", TWINBI_PUBLIC_ORIGIN="http://127.0.0.1:65175")
+
+def deny(event, args):
+    if event == "socket.__new__" and args[1] == socket.AF_UNIX:
+        return  # asyncio self-pipe only; connect/bind/DNS/INET remain forbidden
+    if event.startswith(('socket.', 'subprocess.')) or event in {'os.system', 'os.posix_spawn'}:
+        raise AssertionError('offline check attempted IO')
+sys.addaudithook(deny)
+import psycopg
+
+def no_db(*args, **kwargs):
+    raise AssertionError('offline check attempted real DB')
+psycopg.connect = psycopg.Connection.connect = psycopg.AsyncConnection.connect = no_db
+
+from analysis_scope import OwnedDashboard
+from cost_context import POLICY, summary, unit_cost_period_comparison
+from mcp_contract import APPROVED, SERVER_ID, build_pin, digest, encoded, revision
+from postgres_source import SourceRejected
+import app
+import mcp_functions as functions
+import scoped_comparison as scoped
+import workflow_runner as runner
+import workflow_store as store
+from workflow_graph import validate_graph
+REAL_PUBLIC_RUN = store.public_run
+
+class Reply:
+    def __init__(self, row=None): self.row = row; self.rowcount = 1
+    def fetchone(self): return self.row
+
+class Metadata:
+    """Closed SQL spy: an unanticipated statement fails rather than auto-succeeding."""
+    def __init__(self): self.sql = []; self.run = None; self.definition = None; self.mcp = None; self.native = None
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def execute(self, sql, params=()):
+        self.sql.append((sql, params))
+        if sql.startswith('SET LOCAL') or sql.startswith('SELECT 1 FROM browser_sessions'): return Reply((1,))
+        if sql.startswith('SELECT run_id,request_hash FROM workflow_graph_runs'):
+            return Reply((self.run['run_id'], self.run['request_hash']) if self.run and params[1] == self.run['idempotency_key'] else None)
+        if sql.startswith('INSERT INTO workflow_definitions'):
+            self.definition = dict(zip(('definition_id','workspace_id','draft_hash','graph_json'), params))
+            return Reply()
+        if sql.lstrip().startswith('INSERT INTO workflow_graph_runs'):
+            keys = ('run_id','session_id','superset_dashboard_id','workspace_id','definition_id','version_id','activation_id','mode','graph_hash','graph_json','pins_json','scope_json','inputs_json','cursor','idempotency_key','request_hash','retry_of')
+            self.run = dict(zip(keys, params))
+            for key in ('graph_json','pins_json','scope_json','inputs_json'): self.run[key] = json.loads(self.run[key])
+            self.run.update(status='running', revision=1, stale=False, lease_id=str(uuid4()), generation=1)
+            return Reply()
+        if sql.startswith('INSERT INTO workflow_node_runs'): return Reply()
+        if sql.startswith('SELECT to_jsonb(r), (lease_id'): return Reply((deepcopy(self.run), self.run['stale']))
+        if sql.startswith('SELECT to_jsonb(r),to_jsonb(n)'):
+            assert 'FOR SHARE OF r' in sql and "r.status='running'" in sql and 'r.lease_until>now()' in sql
+            if not self.run or self.run['status'] != 'running' or self.run['stale']: return Reply()
+            expected = (self.run['run_id'], 'summary', self.call_id, self.run['lease_id'], self.run['generation'])
+            return Reply((deepcopy(self.run), {'node_id':'summary', 'input_json':{}})) if params == expected else Reply()
+        if sql.startswith("UPDATE workflow_graph_runs SET status='cancelled'"):
+            self.run.update(status='cancelled', revision=self.run['revision']+1, lease_id=None); return Reply()
+        if sql.startswith('UPDATE workflow_node_runs SET status='): return Reply()
+        if sql.lstrip().startswith('INSERT INTO mcp_function_runs'):
+            self.mcp = params; return Reply()
+        if sql.lstrip().startswith('UPDATE mcp_function_runs SET claimed_at'):
+            p = self.mcp
+            return Reply((p[0],p[3],p[4],p[5],p[6],json.loads(p[7])))
+        if sql.startswith('SELECT scope_json,native_run_id FROM mcp_function_runs'):
+            return Reply((json.loads(self.mcp[7]), None))
+        if sql.startswith('SELECT approved,available,build_pin FROM mcp_descriptors'):
+            return Reply((True, True, 'stale-build-pin'))
+        raise AssertionError('unexpected SQL: '+sql.splitlines()[0])
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.db = Metadata()
+        self.dashboard = OwnedDashboard(str(uuid4()), 'fixture-user', 'fixture-workspace', 91, None, None,
+            'cost', UUID(str(uuid4())), {'source_id':str(uuid4())})
+        self.state = {'normalization_version':3, 'workspace_id':self.dashboard.workspace_id,
+            'session_id':self.dashboard.session_id, 'superset_dashboard_id':91, 'revision':7,
+            'active_tabs':['TAB-cost-profit'], 'filters':[{'column':'product','values':['A']},
+            {'column':'invoice_month','values':['2026-02-01']}], 'observed_at':datetime.now(timezone.utc).isoformat(),
+            'superset_filter_state_key':'fixture-only', 'chart_selection':None}
+        self.body = {'dataset_id':str(self.dashboard.dataset_id), 'expected_state_revision':7, 'idempotency_key':str(uuid4())}
+        self.dataset = {'dataset_id':self.body['dataset_id'], 'source_id':self.dashboard.binding['source_id'],
+            **{key:'fixture-'+key for key in ('schema_fingerprint','principal','host','hostaddr','port','sslmode','mapping_id')}}
+        self.approval = {**self.dataset, 'dashboard_id':91, 'dashboard_kind':'cost', 'binding':self.dashboard.binding,
+            'region_activation':None, 'policy':POLICY}
+        self.stack = ExitStack(); self.addCleanup(self.stack.close)
+        for module in (runner, functions): self.stack.enter_context(patch.object(module, 'bounded_connect', side_effect=lambda c:c))
+        self.stack.enter_context(patch.object(runner, 'approval', return_value=self.approval))
+        self.stack.enter_context(patch.object(functions, 'load_dataset', return_value=self.dataset))
+        self.stack.enter_context(patch.object(store, 'find_owned_dashboard', return_value=self.dashboard))
+        self.stack.enter_context(patch.object(store, 'public_run', side_effect=lambda *_:deepcopy(self.db.run)))
+
+    def start(self, body=None, snapshot=None):
+        return runner.start(lambda:self.db, self.dashboard, None, body or self.body,
+            comparison_snapshot=snapshot or scoped.capture({name:APPROVED[name]['tool'] for name in scoped.TOOLS}, build_pin()),
+            state_loader=lambda connection:deepcopy(self.state))
+
+    def test_graph_and_descriptor_capture(self):
+        from validate_d4 import period_graph
+        expected=period_graph();expected['purpose']=scoped.fixed_graph()['purpose']
+        self.assertEqual(scoped.fixed_graph(), expected)
+        self.assertEqual(len(validate_graph(scoped.fixed_graph())['tool_pins']), 2)
+        valid = {name:deepcopy(APPROVED[name]['tool']) for name in scoped.TOOLS}
+        for tool in scoped.TOOLS:
+            bad=deepcopy(valid); bad[tool]['description']='changed'
+            with self.assertRaises(SourceRejected): scoped.capture(bad,build_pin())
+        with self.assertRaises(SourceRejected): scoped.capture(valid,'stale')
+        snap=scoped.capture(valid,build_pin()); snap['expires_at']=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
+        with self.assertRaises(SourceRejected): scoped.validate_capture(snap)
+        for key,value in (('version',True),('sdk_version','old'),('protocol','old'),('tools',{})):
+            bad=scoped.capture(valid,build_pin());bad[key]=value
+            with self.assertRaises(SourceRejected):scoped.validate_capture(bad)
+        self.assertEqual(self.db.sql,[])
+        copied=scoped.capture(valid,build_pin());copied['tools'][scoped.TOOLS[0]]['tool']['description']='mutated'
+        self.assertNotEqual(copied['tools'][scoped.TOOLS[0]],APPROVED[scoped.TOOLS[0]])
+
+    def test_start_transaction_state_and_no_catalog_writes(self):
+        run=self.start(); scoped.validate(run)
+        writes=[sql for sql,_ in self.db.sql if sql.lstrip().startswith(('INSERT','UPDATE','DELETE'))]
+        self.assertEqual(len(writes),6)  # one definition, one run, four nodes
+        self.assertFalse(any('mcp_descriptor' in sql or 'catalog_status' in sql for sql,_ in self.db.sql))
+        self.assertTrue('browser_sessions' in self.db.sql[0][0] and 'FOR UPDATE' in self.db.sql[0][0])
+        self.assertEqual(run['scope_json']['state'],self.state)
+        self.state['filters'][0]['values']=['B']
+        scoped.validate(run)  # later BI state is not a rewrite of the saved snapshot
+        self.assertEqual(run['scope_json']['state']['filters'][0]['values'],['A'])
+
+    def test_wrong_state_before_insert(self):
+        body={**self.body,'expected_state_revision':8}
+        with self.assertRaises(app.HTTPException): self.start(body)
+        self.assertFalse(any('INSERT' in sql for sql,_ in self.db.sql))
+
+    def test_idempotent_terminal_expired_history_does_not_recapture(self):
+        original=self.start(); count=len(self.db.sql)
+        for status in ('succeeded','cancelled','failed'):
+            self.db.run['status']=status
+            snap=self.db.run['scope_json']['comparison_binding']['snapshot']
+            snap['captured_at']='2020-01-01T00:00:00+00:00'; snap['expires_at']='2020-01-01T00:05:00+00:00'
+            b=self.db.run['scope_json']['comparison_binding'];b['hash']=digest({k:b[k] for k in ('snapshot','context')})
+            returned=runner.comparison_existing(lambda:self.db,self.dashboard,self.body)
+            self.assertEqual(returned['run_id'],original['run_id'])
+            with self.assertRaises(SourceRejected):scoped.validate(self.db.run)
+        self.assertFalse(any('INSERT' in sql for sql,_ in self.db.sql[count:]))
+        with self.assertRaises(app.HTTPException):runner.comparison_existing(lambda:self.db,self.dashboard,{**self.body,'expected_state_revision':8})
+
+    def test_mutations_and_replay(self):
+        good=self.start()
+        mutations=[lambda r:r.update(run_id=str(uuid4())),lambda r:r.update(workspace_id='foreign'),
+            lambda r:r.update(session_id=str(uuid4())),lambda r:r.update(superset_dashboard_id=99),
+            lambda r:r['scope_json'].update(dataset_id=str(uuid4())),lambda r:r['scope_json'].update(source_id=str(uuid4())),
+            lambda r:r['scope_json']['state'].update(revision=99),lambda r:r['graph_json']['nodes'].pop(),
+            lambda r:r['scope_json'].update(comparison_binding={}),lambda r:r['scope_json'].update(comparison_binding=None),
+            lambda r:r['scope_json'].pop('comparison_binding'),lambda r:r.update(status='cancelled')]
+        for mutate in mutations:
+            bad=deepcopy(good);mutate(bad)
+            with self.subTest(mutation=mutations.index(mutate)), self.assertRaises(SourceRejected):scoped.validate(bad)
+        with self.assertRaises(SourceRejected):scoped.approved_tool(good,SERVER_ID,'cost.compare_margin_target',revision(APPROVED['cost.compare_margin_target']))
+        with patch.object(scoped,'build_pin',return_value='new-code'):
+            with self.assertRaises(SourceRejected):scoped.validate(good)
+
+    def test_actual_grant_claim_cancel_and_late_output_fence(self):
+        self.start();self.db.call_id=str(uuid4());run=self.db.run
+        graph={k:run[k] for k in ('run_id','lease_id','generation','graph_hash','version_id','activation_id')};graph['node_id']='summary'
+        call_id, token=functions.create_grant(lambda:self.db,self.dashboard,self.state,SERVER_ID,scoped.TOOLS[0],revision(APPROVED[scoped.TOOLS[0]]),{},run_id=self.db.call_id,graph_scope=graph)
+        with patch.object(functions,'find_owned_dashboard',return_value=self.dashboard):
+            self.assertEqual(functions.claim_grant(lambda:self.db,token,scoped.TOOLS[0],{})[0],call_id)
+        runner.cancel(lambda:self.db,self.dashboard,run['run_id'],1)
+        with self.assertRaises(SourceRejected):functions.create_grant(lambda:self.db,self.dashboard,self.state,SERVER_ID,scoped.TOOLS[0],revision(APPROVED[scoped.TOOLS[0]]),{},run_id=self.db.call_id,graph_scope=graph)
+        with self.assertRaises(SourceRejected):functions.accept_output(lambda:self.db,self.dashboard,call_id,scoped.TOOLS[0],{})
+        self.assertFalse(any('mcp_descriptor' in sql for sql,_ in self.db.sql))
+
+    def test_default_global_guard_and_scoped_publish_retry(self):
+        with self.assertRaises(SourceRejected):runner.validate_current(lambda:self.db,scoped.fixed_graph())
+        run=self.start()
+        with self.assertRaises(SourceRejected):runner.start(lambda:self.db,self.dashboard,self.state,{'idempotency_key':str(uuid4())},retry_of=run['run_id'])
+        with patch.object(runner,'definitions',return_value={'graph_json':run['graph_json']}):
+            with self.assertRaisesRegex(SourceRejected,'comparison_draft_only'):
+                runner.publish(lambda:self.db,self.dashboard,run['definition_id'],1,run['run_id'])
+
+    def test_http_contract_capture_and_idempotent_precheck(self):
+        payload=app.ComparisonDraftStart(**self.body)
+        for injected in ('snapshot','graph','build_pin','approval','mode'):
+            with self.assertRaises(ValueError):app.ComparisonDraftStart(**self.body,**{injected:{}})
+        import anyio
+        snapshot=scoped.capture({n:APPROVED[n]['tool'] for n in scoped.TOOLS},build_pin())
+        with patch.object(app,'authorize_dashboard',return_value=self.dashboard),patch.object(app,'capture_comparison_tools',new=AsyncMock(return_value=snapshot)) as capture,patch.object(app,'connect',side_effect=lambda:self.db),patch.object(app,'ensure_state'),patch.object(app,'state_row',return_value=None),patch.object(app,'canonical_state',return_value=deepcopy(self.state)):
+            result=anyio.run(app.comparison_draft_start,None,'ws','session','91',payload)
+            self.assertIsNotNone(result['scope_json']['comparison_binding']);self.assertEqual(capture.await_count,1)
+            anyio.run(app.comparison_draft_start,None,'ws','session','91',payload)
+            self.assertEqual(capture.await_count,1)
+        @asynccontextmanager
+        async def fake_server():yield object()
+        with patch.object(functions,'server_client',fake_server),patch.object(functions,'collect_tools',new=AsyncMock(return_value=({n:APPROVED[n]['tool'] for n in scoped.TOOLS},1))),patch.object(functions,'install_snapshot',side_effect=AssertionError('global write')):
+            self.assertEqual(set(anyio.run(functions.capture_comparison_tools)['tools']),set(scoped.TOOLS))
+
+    def test_capture_deadline_and_quiet_failure_do_not_write(self):
+        import anyio
+        @asynccontextmanager
+        async def fake_server(): yield object()
+        async def too_slow(*args): await anyio.sleep(1)
+        for fail in (ValueError('SYNTHETIC_PRIVATE_CANARY'), too_slow):
+            collector=AsyncMock(side_effect=fail)
+            with patch.object(functions,'server_client',fake_server), patch.object(functions,'collect_tools',collector), patch.object(functions,'ACTIVE_TIMEOUT_SECONDS',0.01):
+                with self.assertRaises(SourceRejected) as caught:anyio.run(functions.capture_comparison_tools)
+                self.assertEqual(caught.exception.reason,'comparison_capture_failed')
+                self.assertNotIn('CANARY',str(caught.exception))
+        self.assertEqual(self.db.sql,[])
+
+    def test_actual_arithmetic_and_existing_d4_boundary_checks(self):
+        import validate_d4
+        validate_d4.checks()
+        native=lambda c:summary([{'quantity':'10','cogs':str(c),'revenue':'2000','gross_profit':str(2000-c)}])
+        result={'current':native(1200),'comparison':native(1000),'comparison_status':'ready'}
+        compared=unit_cost_period_comparison({'products':['A'],'current_month':'2026-02-01','comparison_month':'2026-01-01'},result,self.state)
+        self.assertEqual((compared['difference'],compared['change_ratio'],compared['unit']),('20','0.2','KRW/ea'))
+        run=self.start();run['status']='succeeded'
+        inputs={'products':['A'],'current_month':'2026-02-01','comparison_month':'2026-01-01'}
+        native={'run_id':str(uuid4()),'input':inputs,'result':result,
+            'evidence':{'queried_at':self.state['observed_at'],'analysis_state':self.state}}
+        derived={'summary_run_id':native['run_id'],'input':inputs,'result':compared,
+            'evidence':{'summary_hash':digest({k:native[k] for k in ('input','result','evidence')}),
+            'queried_at':native['evidence']['queried_at']}}
+        run['nodes']=[{'node_id':'summary','status':'succeeded','output_json':native},
+            {'node_id':'compare','status':'succeeded','output_json':derived}]
+        refs=scoped.draft_references(run)
+        self.assertFalse(refs['published']);self.assertEqual(refs['kind'],'draft_diagnostic')
+        self.assertEqual([r['period'] for r in refs['references']],['2026-01-01','2026-02-01'])
+        self.assertEqual([r['field_path'] for r in refs['references']],
+            [['result','previous_unit_cost'],['result','current_unit_cost']])
+        self.assertEqual(len({r['summary_run_id'] for r in refs['references']}),1)
+        self.db.run=deepcopy(run);self.db.run.update(charged_seconds=0,tool_calls=2,result_bytes=0,lease_until=None)
+        with patch.object(store,'nodes',return_value={n['node_id']:n for n in run['nodes']}):
+            self.assertEqual(REAL_PUBLIC_RUN(self.db,self.dashboard,run['run_id'])['draft_references'],refs)
+        derived['evidence']['summary_hash']='tampered'
+        with self.assertRaises(SourceRejected):scoped.draft_references(run)
+
+if __name__=='__main__': unittest.main()

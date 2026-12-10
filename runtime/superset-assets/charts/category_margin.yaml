@@ -1,0 +1,29 @@
+slice_name: Category revenue and margin
+viz_type: table
+params:
+  adhoc_filters: []
+  all_columns: []
+  annotation_layers: []
+  color_pn: true
+  datasource: 1__table
+  granularity_sqla: sale_date
+  groupby: [category]
+  metrics: [sum_revenue, sum_cost, gross_margin]
+  order_by_cols: []
+  order_desc: true
+  percent_metrics: []
+  queryFields: {groupby: groupby, metrics: metrics}
+  query_mode: aggregate
+  row_limit: 100
+  show_cell_bars: true
+  table_timestamp_format: smart_date
+  time_grain_sqla: P1D
+  time_range: No filter
+  timeseries_limit_metric: sum_revenue
+  url_params: {}
+  viz_type: table
+query_context: >-
+  {"datasource":{"id":1,"type":"table"},"force":false,"queries":[{"filters":[],"columns":["category"],"metrics":["sum_revenue","sum_cost","gross_margin"],"row_limit":100,"order_desc":true}],"result_format":"json","result_type":"full"}
+uuid: d9503927-6439-4bfb-89c9-9c9a52cc0c66
+dataset_uuid: 982d8f00-acde-4bd1-9463-50e1d09ecbcb
+version: 1.0.0

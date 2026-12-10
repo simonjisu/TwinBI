@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Offline real-function contracts with a memory DB/transport; no App/DB/SDK runtime proof."""
+import ast
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import re
+import socket
+import time
+from types import SimpleNamespace as NS
+from typing import Literal
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+API = Path(__file__).resolve().parents[1] / 'runtime/api'
+
+def baseline_source(revision, filename):
+    return (API.parents[1] / "validation" / "resolver_baselines" / revision / filename).read_text()
+
+
+class Rejected(Exception):
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+class HTTPException(Exception):
+
+    def __init__(self, status, detail):
+        self.status_code, self.detail = (status, detail)
+
+def load(file, env, names=None):
+    tree = ast.parse((API / file).read_text())
+    nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign)) and (names is None or getattr(n, 'name', None) in names or (isinstance(n, ast.Assign) and any((isinstance(t, ast.Name) and t.id in names for t in n.targets))))]
+    if file == 'context_resolver.py':
+        nodes += [n for n in tree.body if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
+            and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == 'update'
+            and isinstance(n.value.func.value, ast.Name) and n.value.func.value.id == 'METRIC_TERMS']
+    nodes.sort(key=lambda n: n.lineno)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), file, 'exec'), env)
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate')
+        result[key] = value
+    return result
+
+async def run_sync(function, *args):
+    return function(*args)
+
+class Checks(unittest.TestCase):
+
+    def setUp(self):
+        common = dict(json=json, hashlib=hashlib, re=re, Decimal=Decimal, deepcopy=deepcopy, datetime=datetime, timedelta=timedelta, timezone=timezone, uuid4=uuid4, BaseModel=BaseModel, ConfigDict=ConfigDict, Field=Field, Literal=Literal, ValidationError=ValidationError, HTTPException=HTTPException, SourceRejected=Rejected, AgentUnavailable=Rejected, SupersetError=Rejected, unique_object=unique_object, time=time)
+        ae = dict(common)
+        load('analysis_evidence.py', ae, {'encoded', 'digest', 'timestamp', 'matches', 'METRICS', 'MINI_DATASET'})
+        self.aer = NS(**{k: v for k, v in ae.items() if k not in common})
+        self.db = NS(sql=[], __enter__=None)
+
+        class Connection:
+
+            def __enter__(inner):
+                return inner
+
+            def __exit__(inner, *args):
+                return False
+
+            def execute(inner, sql, args=None):
+                self.db.sql.append(sql)
+                return NS(fetchone=lambda: ('new-turn', 'request-hash', {'status': 'resolving', 'question_state': self.state, 'resolver': {'deadline': (datetime.now(timezone.utc) + timedelta(seconds=50)).isoformat()}}) if 'FOR UPDATE' in sql else None)
+        self.connect = Connection
+        self.dashboard = NS(session_id='session', user_id='reader', workspace_id='workspace', dashboard_id=7, dataset_id=None, kind='mini_erp', binding=None, category_chart_id=2, region_chart_id=1)
+        self.state = {'workspace_id':'workspace','session_id':'session','superset_dashboard_id':7,
+            'filters': [], 'chart_selection': {'values': ['South']}, 'active_tabs': ['TAB-category'], 'revision': 3}
+        rt = dict(common, aer=self.aer, bounded_connect=lambda f: f, find_owned_dashboard=lambda *a: self.dashboard)
+        load('evidence_retrieval.py', rt)
+        self.retrieval = NS(**{k: v for k, v in rt.items() if k not in common})
+        sem = dict(common, aer=self.aer, retrieval=self.retrieval)
+        load('semantic_intent.py', sem)
+        self.semantic = NS(**{k:v for k,v in sem.items() if k not in common})
+        env = dict(common, aer=self.aer, retrieval=self.retrieval, semantic_intent=self.semantic, bounded_connect=lambda f: f, anyio=NS(to_thread=NS(run_sync=run_sync)), httpx2=NS(HTTPError=type('HTTPError', (Exception,), {})), completion_body=lambda body: self.aer.encoded(body).encode())
+        load('context_resolver.py', env)
+        self.env = env
+        self.records = [self.record('past', 'North'), self.record('current', 'South')]
+        self.parents = [self.parent('older', self.records[0], 'table'), self.parent('latest', self.records[0], 'rank')]
+        self.reset_context()
+        self.aer.read = lambda *a, evidence_ids=None: deepcopy(next((r for r in self.records if r['id'] == a[3]))) if len(a) > 3 else {'records': deepcopy([r for r in self.records if evidence_ids is None or r['id'] in evidence_ids])}
+        rt['history'] = lambda app, dash, state, ids: {p['turn_id']: deepcopy(p) for p in self.parents if p['turn_id'] in ids}
+        self.retrieval.get = rt['get']
+        self.create = Mock(wraps=rt['create'])
+        self.retrieval.create = self.create
+        self.env['validate_proposal'] = Mock(wraps=self.env['validate_proposal'])
+        self.env['uuid4'] = lambda: 'target-only-fixture-salt'
+        self.reset_context()
+        self.retrieval.history = lambda app, dashboard, state, ids: {p['turn_id']: deepcopy(p) for p in self.parents if p['turn_id'] in ids}
+        self.env['recent_completed_turn_ids'] = lambda connection, dashboard: list(reversed([p['turn_id'] for p in self.parents]))
+        self.actual_load_context = self.env['load_context']
+
+    def record(self, identifier, region):
+        return {'id': identifier, 'owner': {'workspace_id': 'workspace', 'session_id': 'session', 'dashboard_id': 7, 'source_id': 'fixture:mini_erp_v1', 'dataset_id': self.aer.MINI_DATASET}, 'origin': {'kind': 'chart', 'contract': 'mini_category', 'chart_id': 2}, 'scope': {'metrics': [{'id': name, 'label': 'sum_revenue' if name == 'category_revenue' else 'sum_cost', 'unit': 'KRW'} for name in ('category_revenue', 'category_cost')], 'filters': [{'column': 'region', 'operator': 'IN', 'values': [region]}], 'dimensions': ['category'], 'period_scope': 'all_fixture_dates', 'policy_version': 'mini_erp_v1', 'result_limit': 100}, 'result': {'rows': [{'category': 'Synthetic', 'category_revenue': '19', 'category_cost': '7'}]}, 'provenance': {'queried_at': datetime.now(timezone.utc).isoformat(), 'expires_at': (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}, 'eligibility': {'within_ttl': True}}
+
+    def parent(self, identifier, record, operation):
+        return {'turn_id': identifier, 'status': 'resolved', 'selected': [record['id']], 'selected_hashes': {record['id']: self.retrieval.record_hash(record)}, 'intent': {'metric': 'category_revenue', 'operation': operation, 'scope': 'current'}}
+
+    def reset_context(self):
+        self.context = self.env['prepare_context'](self.records, list(reversed(self.parents)), self.state, self.dashboard, 'generic follow-up')
+
+    def semantic_selection(self, metric, operation='rank', target='current'):
+        contract = self.semantic.contract(self.context, self.state, self.dashboard.kind)
+        return {'status':'resolved', 'plan_ref':contract['public']['catalog_ref'] + '/' + metric + '.' + operation + '/' + target}
+
+    def assert_role_projection_only(self, actual, previous):
+        restored=deepcopy(actual);tag=restored['public']['catalog_ref'];oldtag=previous['public']['catalog_ref']
+        for key in ('current_scope_refs','latest_distinct_history_scope_ref'):restored['public'].pop(key,None)
+        restored['public']['catalog_ref']=oldtag
+        restored['pattern']=restored['pattern'].replace(tag,oldtag)
+        restored['hash']=self.aer.digest(restored['public'])
+        self.assertEqual(restored,previous)
+
+    def call_resolve(self, selection, *, failure_detail=False):
+
+        async def completion(*args):
+            return {'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': json.dumps(selection)}}]}
+        failed = Mock(side_effect=lambda _, dashboard, turn, evidence, reason: {'status':'failed','resolver':evidence,'reason':reason,'selected':[],'cards':[],'claims':[]}) if failure_detail else Mock(return_value={'status':'failed'})
+        self.env.update(load_context=lambda *a: self.context, settings=lambda: {'model': 'twinbi-local', 'base_url': 'http://unused.invalid', 'timeout': 20}, bounded_completion=completion, fail=failed)
+        coroutine = self.env['resolve'](self.connect, self.dashboard, self.state, {'message': self.context['public']['question'], 'idempotency_key': 'request'}, 'new-turn', 'request-hash')
+        try:
+            coroutine.send(None)
+        except StopIteration as result:
+            return result.value
+        finally:
+            coroutine.close()
+        raise AssertionError('unexpected asynchronous I/O')
+
+    def attach(self, message="here?"):
+        self.context = self.actual_load_context(self.connect, self.dashboard, self.state, message)
+        return self.context.get("_current_followup_hint")
+
+    def test_closed_current_deixis_and_near_misses(self):
+        for message in ("여기", "여기는?", "이곳은？", "이 쪽도?", "현재 선택은?", "이 범위는?",
+                        "HERE?", "this view?", "what about here?", "this target", "\t이 화면은? "):
+            self.assertTrue(self.env["current_target_only"](message), message)
+        for message in ("저기는?", "거기는?", "그곳은?", "여기는 아니고", "여기는 어때?", "여기 최대", "여기 매출",
+                        "여기는 이번달", "여기와 이전", "부산은?", "what about there?", "here instead", "here rank",
+                        "이 지역의 분류별 매출은?", "그중 가장 큰 분류는?", "이전 지역 결과도 보여줘",
+                        "here\n", "here\r", "here\u2028", "here\u2029", "he\nre", "here\x85", "here\v", "here\f"):
+            self.assertFalse(self.env["current_target_only"](message), message)
+
+    def prior_context(self, question='이전 지역 결과도 보여줘'):
+        self.parents=[self.parent('old-table',self.records[0],'table'),
+            self.parent('old-rank',self.records[0],'rank'),self.parent('current-rank',self.records[1],'rank')]
+        self.attach(question)
+        return self.semantic.contract(self.context,self.state,self.dashboard.kind)
+
+    def test_prior_scope_closed_request_paraphrases_and_nonrequests(self):
+        for question, dimension in [('이전 지역 결과도 보여줘','region'),('앞선 지역의 값을 표시해 주세요?','region'),
+            ('이전 상품 결과를 보여주세요','product'),('이전 제품 결과 보여줘','product'),('앞선 항목 값도 보여 줘','product'),
+            ('이전 범위 결과를 보여줘','scope'),('이전 선택 결과 보여주세요','scope'),('앞선 화면 값을 표시해주세요','scope'),
+            ('show the results for the previous region','region'),('Display me the value of the earlier product.','product'),
+            ('show results for earlier scope','scope'),('show values for the previous selection','scope'),
+            ('display the result for the earlier view?','scope'),('show the result of the previous item','product')]:
+            self.assertEqual(self.env['prior_scope_dimension'](question),dimension,question)
+        for question in ('이전 답변 결과도 보여줘','아까 답을 보여줘','previous answer','show the previous answer',
+            'show the result for the previous month','이전 달 결과도 보여줘','전월 결과를 보여줘',
+            '이전 지역 매출 결과도 보여줘','이전 지역 최대 결과도 보여줘','이전 지역 결과는 보여주지마',
+            '이전 지역 말고 현재 지역 결과 보여줘','이전 지역 결과도 보여줘 그리고 비교해줘',
+            '이전 North 지역 결과도 보여줘','show revenue for the previous region',
+            'show results for the previous region not current','show results for previous region and product',
+            'show results for the previous answer','show results for previous region\n','show results for previous region\u2028'):
+            self.assertIsNone(self.env['prior_scope_dimension'](question),question)
+
+    def test_prior_scope_projects_exact_parent_and_constrains_target_not_meaning(self):
+        contract=self.prior_context()
+        hint=contract['public']['prior_scope_hint'];parent=hint['previous_parent_ref']
+        self.assertEqual(set(hint),{'omitted_meaning_ref','previous_parent_ref'})
+        self.assertEqual(self.context['parents'][parent]['turn_id'],'old-rank')
+        self.assertEqual(self.context['parents'][hint['omitted_meaning_ref']]['turn_id'],'current-rank')
+        self.assertEqual(contract['public']['resolved_target_constraint'],'previous:'+parent)
+        for metric in self.env['METRIC_DOMAINS']['mini_erp']:
+            for operation in ('value','table','rank','months'):
+                raw={'status':'resolved','plan_ref':contract['public']['catalog_ref']+'/'+metric+'.'+operation+'/previous:'+parent}
+                self.assertEqual(self.semantic.decode(json.dumps(raw),contract)[1]['parent_ref'],parent)
+        self.env['validate_proposal'].reset_mock()
+        result=self.call_resolve(self.semantic_selection('category_revenue',target='previous:'+parent))
+        self.assertEqual(result['status'],'resolved');self.assertEqual(result['parent_turn_id'],'old-rank')
+        self.assertEqual(result['selected'],['past']);self.assertEqual(self.env['validate_proposal'].call_count,1)
+        self.assertTrue(result['resolver']['semantic_prior_scope_hint']['sent_to_model'])
+
+    def test_prior_scope_raw_wrong_target_rejected_and_ambiguity_never_filled(self):
+        contract=self.prior_context();parent=contract['public']['prior_scope_hint']['previous_parent_ref']
+        other=next(ref for ref,p in self.context['parents'].items() if p['turn_id']=='current-rank')
+        for target in ('current','previous:'+other,'difference:'+parent):
+            raw=self.semantic_selection('category_revenue',target=target)
+            result=self.call_resolve(raw,failure_detail=True)
+            self.assertEqual(result['status'],'failed');self.assertEqual(result['selected'],[])
+            self.assertEqual(json.loads(result['resolver']['model_response']),raw)
+            self.assertFalse(result['resolver']['model_selection_accepted'])
+        for status in ('ambiguous','unsupported'):
+            raw={'status':status,'plan_ref':''};result=self.call_resolve(raw)
+            self.assertEqual(result['status'],status);self.assertEqual(result['cards'],[]);self.assertEqual(result['claims'],[])
+            self.assertEqual(json.loads(result['resolver']['model_response']),raw)
+
+    def test_prior_scope_unasked_metric_or_operation_is_not_computed_from_multimetric_AER(self):
+        contract=self.prior_context();parent=contract['public']['prior_scope_hint']['previous_parent_ref']
+        for metric,operation in (('category_cost','rank'),('category_revenue','table')):
+            raw=self.semantic_selection(metric,operation,target='previous:'+parent)
+            result=self.call_resolve(raw)
+            self.assertEqual(result['status'],'ambiguous');self.assertEqual(result['claims'],[]);self.assertEqual(result['cards'],[])
+            self.assertEqual(json.loads(result['resolver']['model_response']),raw)
+            self.assertFalse(result['resolver']['semantic_intent_accepted'])
+            self.assertFalse(result['resolver']['model_selection_accepted'])
+
+    def test_prior_scope_without_proof_cannot_answer_with_current_scope(self):
+        for change in ('stale','missing','tie','foreign','unit','period','wrongdimension','twoaxes','meaning'):
+            self.setUp()
+            if change=='stale':self.records[1]['eligibility']['within_ttl']=False
+            if change=='missing':self.records=self.records[1:]+[self.record('past','South')]
+            if change=='tie':
+                other=self.record('other','South');other['origin']['chart_id']=9;self.records.append(other)
+            if change=='foreign':self.records[0]['owner']['session_id']='foreign'
+            if change=='unit':self.records[0]['scope']['metrics'][0]['unit']='ea'
+            if change=='period':self.records[0]['scope']['period_scope']='selected_month'
+            if change=='twoaxes':self.records[0]['scope']['filters'].append({'column':'product','operator':'IN','values':['Other']})
+            question='이전 상품 결과도 보여줘' if change=='wrongdimension' else '이전 지역 결과도 보여줘'
+            self.parents=[self.parent('old-table',self.records[0],'table'),self.parent('old-rank',self.records[0],'rank'),self.parent('current-rank',self.records[1],'rank')]
+            if change=='meaning':self.parents[1]['intent']['operation']='table'
+            self.attach(question)
+            contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+            self.assertNotIn('prior_scope_hint',contract['public'],change)
+            self.assertNotIn('resolved_target_constraint',contract['public'],change)
+            result=self.call_resolve(self.semantic_selection('category_revenue',target='current'))
+            self.assertEqual(result['status'],'needs_evidence',change);self.assertEqual(result['claims'],[],change)
+            self.assertFalse(result['resolver']['semantic_intent_accepted'])
+
+    def test_prior_scope_hash_and_public_forgery_do_not_supply_relation(self):
+        for change in ('question','history','record','owner','role','public'):
+            self.setUp();self.prior_context()
+            hint=self.context['_semantic_prior_scope_hint']
+            if change=='question':self.context['public']['question']='unknown'
+            if change=='history':self.context['parents'][hint['previous_parent_ref']]['intent']['operation']='table'
+            if change=='record':self.context['mapping'][next(t['candidate_ref'] for t in self.context['public']['recent'] if t['ref']==hint['previous_parent_ref'])]['result']['rows']=[]
+            if change=='owner':self.state['session_id']='foreign'
+            if change=='role':self.context['public']['latest_distinct_history_scope_ref']='s0000000000'
+            if change=='public':
+                self.context.pop('_semantic_prior_scope_hint');self.context['public']['prior_scope_hint']={'omitted_meaning_ref':'forged','previous_parent_ref':'forged'}
+            self.assertNotIn('prior_scope_hint',self.semantic.contract(self.context,self.state,self.dashboard.kind)['public'],change)
+
+    def test_prior_scope_old_answer_explicit_metrics_and_nonrequests_preserve_original_wire(self):
+        path='1d15285'
+        old=dict(self.semantic.contract.__globals__)
+        nodes=[n for n in ast.parse(baseline_source(path, "semantic_intent.py")).body if isinstance(n,ast.FunctionDef) and n.name in {'contract','payload'}]
+        exec(compile(ast.Module(body=nodes,type_ignores=[]),str(path),'exec'),old)
+        self.semantic.contract.__globals__['uuid4']=old['uuid4']=lambda:'fixed-semantic-salt'
+        for question in ('이전 답변 결과도 보여줘','아까 North는?', '여기는?', '이전 지역 매출 결과도 보여줘',
+            '전월 결과도 보여줘','이전 지역 결과도 보여줘 말고','show the previous answer','unknown','아까 North와 비교하면?'):
+            self.attach(question)
+            actual=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+            previous=old['contract'](self.context,self.state,self.dashboard.kind)
+            self.assertEqual(self.semantic.payload(actual,'model'),old['payload'](previous,'model'),question)
+
+    def test_metric_aliases_are_existing_declarations_without_canonical_duplicates(self):
+        self.assertEqual(self.env["METRICS"]["gross_profit"]["aliases"], ["이익"])
+        for key, metric in self.env["METRICS"].items():
+            for alias in metric.get("aliases", []):
+                self.assertEqual(self.env["METRIC_TERMS"][alias], key)
+                self.assertNotIn(alias, (key, key.replace("_", " "), metric["label"].split("(")[0].strip()))
+
+    def test_declared_term_refactor_preserves_original_guard(self):
+        baseline = '4f37f35'
+        node = next(n for n in ast.parse(baseline_source(baseline, 'context_resolver.py')).body if isinstance(n, ast.FunctionDef) and n.name == 'explicit_meaning_conflict')
+        old = dict(self.env)
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(baseline), 'exec'), old)
+        cases = list(self.env['METRIC_TERMS']) + [
+            '이 상품의 단위원가는?', '마진율과 단위원가는?', '단위원가 말고 매출', 'not unit cost',
+            '분류별 이익은?', 'gross profit rather than revenue', '매출총이익률', '판매원가율',
+            'my_unit_cost_id', 'UNIT COST', 'unit   cost', 'same metric', 'KRW/ea',
+            '아까 North와 비교하면?', '전월보다 얼마나 올랐어?', '단위원가 없는가?',
+            'unit cost revenue', 'revenue unit cost', '단위원가 단위원가는?', '수량과 매출', '단위 원가는?']
+        recent = [{'intent': {'metric':'margin_ratio'}}]
+        for question in cases:
+            for metric in self.env['METRICS']:
+                for domain in (None, self.env['METRIC_DOMAINS']['cost'], self.env['METRIC_DOMAINS']['mini_erp']):
+                    if domain == self.env['METRIC_DOMAINS']['mini_erp'] and ('revenue', 'revenue') in self.env['declared_metric_mentions'](question):
+                        continue  # The new source-local revenue alias has its own positive and conflict cases.
+                    args = (question, {'metric':metric}, recent, 'KRW/ea', domain)
+                    self.assertEqual(self.env['explicit_meaning_conflict'](*args), old['explicit_meaning_conflict'](*args), args)
+
+    def test_explicit_metric_refs_are_lexical_unique_nonnegated_and_source_allowed_only(self):
+        dashboard = NS(**vars(self.dashboard)); dashboard.kind = 'cost'
+        def context(message): return self.env['prepare_context']([], [], self.state, dashboard, message)
+        for question, expected in [('단위원가는?', 'unit_cost'), ('UNIT COST?', 'unit_cost'),
+            ('상품의 가중 단위원가는?', 'unit_cost'), ('지난달 단위원가는?', 'unit_cost'),
+            ('이익은?', 'gross_profit'), ('마진율은?', 'margin_ratio'), ('매출은?', 'revenue')]:
+            self.assertEqual(context(question)['public']['explicit_question_metric_refs'], [expected])
+        for question in ('same metric', '같은 지표', '아까 North와 비교하면?', 'KRW/ea',
+            '단위원가 말고 매출', '단위원가와 마진율', 'unit_cost revenue', 'not unit cost',
+            "don't show unit cost", 'without revenue', '단위원가 아닌', '단위원가 제외',
+            'category_revenue', '분류별 매출은?', 'unregistered_metric', '매출총이익률', 'my_unit_cost_id'):
+            self.assertNotIn('explicit_question_metric_refs', context(question)['public'], question)
+        self.assertEqual(context('단위원가 단위원가')['public']['explicit_question_metric_refs'], ['unit_cost'])
+        self.assertEqual(context('이익')['public']['candidates'], [])  # No invented evidence/plan.
+        self.attach('분류별 매출은?')
+        self.assertEqual(self.context['public']['explicit_question_metric_refs'], ['category_revenue'])
+        self.attach('분류별 원가는?')
+        self.assertEqual(self.context['public']['explicit_question_metric_refs'], ['category_cost'])
+        current = next(c['ref'] for c in self.context['public']['candidates'] if c['availability'] == 'current')
+        result = self.call_resolve(self.semantic_selection('category_revenue', 'value'))
+        self.assertEqual(result['status'], 'ambiguous'); self.assertEqual(result['selected'], [])
+        self.assertFalse(result['resolver']['model_selection_accepted']); self.create.assert_called_once()
+
+    def test_explicit_metadata_leaves_all_other_context_and_model_ambiguity_unchanged(self):
+        baseline = '4f37f35'
+        node = next(n for n in ast.parse(baseline_source(baseline, 'context_resolver.py')).body if isinstance(n, ast.FunctionDef) and n.name == 'prepare_context')
+        old = dict(self.env); exec(compile(ast.Module(body=[node], type_ignores=[]), str(baseline), 'exec'), old)
+        for message in ('분류별 매출은?', '분류별 이익 말고', 'same metric', '아까 North와 비교하면?'):
+            self.attach(message)
+            previous = old['prepare_context'](deepcopy(self.records), list(reversed(deepcopy(self.parents))), self.state, self.dashboard, message)
+            actual = deepcopy(self.context); actual.pop('_comparison_followup_hint', None); actual.pop('_semantic_comparison_hint', None)
+            actual['public'].pop('explicit_question_metric_refs', None)
+            self.assertEqual(actual, previous)
+        self.attach('분류별 매출은?')
+        result = self.call_resolve({'status':'ambiguous','plan_ref':''})
+        self.assertEqual(result['status'], 'ambiguous'); self.assertEqual(result['selected'], [])
+
+    def test_comparison_paraphrases_and_explicit_unknown_negated_past_stay_default(self):
+        for question in ("아까 North와 비교하면?", "앞서 North랑 대비하면?", "이전에 North와 비교해 주세요.",
+                         "compare this with the earlier North", "how does this compare to previous North?"):
+            self.attach(question)
+            hint = self.context.get("_comparison_followup_hint")
+            self.assertIsNotNone(hint, question)
+            self.assertEqual(set(hint), {"omitted_meaning_ref", "difference_refs"})
+            self.assertEqual([self.context["mapping"][r]["id"] for r in hint["difference_refs"]], ["current", "past"])
+            self.assertEqual(hint["omitted_meaning_ref"], self.context["public"]["recent"][-1]["ref"])
+        for question in ("아까 North와 매출 비교하면?", "아까 North와 비교하면 말고", "아까 North는?",
+                         "아까 North와 비교하면 이번달", "아까 North와 비교하면?\n", "compare this with earlier North instead",
+                         "do not compare this with earlier North", "compare this with earlier North and rank",
+                         "compare this with earlier North last month", "아까 North와 South 비교하면?"):
+            self.attach(question)
+            self.assertNotIn("_comparison_followup_hint", self.context, question)
+
+    def test_comparison_admission_keeps_parent_meaning_ownership_hash_freshness_and_ties(self):
+        for change in ("meaning", "newer_wrong_meaning", "hash", "foreign", "stale", "source", "unit", "policy", "tie", "period"):
+            self.setUp()
+            if change == "meaning": self.parents = [self.parents[0], self.parent("current-turn", self.records[1], "rank")]
+            if change == "newer_wrong_meaning": self.parents = [self.parents[1], self.parent("newer-table", self.records[0], "table"), self.parent("current-turn", self.records[1], "rank")]
+            if change == "foreign": self.records[0]["owner"]["session_id"] = "other"
+            if change == "stale": self.records[1]["eligibility"]["within_ttl"] = False
+            if change == "source": self.records[1]["owner"]["source_id"] = "other"
+            if change == "unit": self.records[1]["scope"]["metrics"][0]["unit"] = "other"
+            if change == "policy": self.records[1]["scope"]["policy_version"] = "other"
+            if change == "period": self.records[1]["scope"]["filters"].append({"column":"invoice_month","operator":"IN","values":["2026-02-01"]})
+            if change == "tie":
+                duplicate = self.record("other", "North"); duplicate["origin"]["chart_id"] = 9; self.records.append(duplicate)
+            self.attach("아까 North와 비교하면?")
+            if change == "hash":
+                self.context["history_hashes"]["latest"] = "changed"
+                self.assertIsNone(self.env["comparison_followup_hint"](self.context, self.state, self.dashboard))
+            else: self.assertNotIn("_comparison_followup_hint", self.context, change)
+        self.setUp(); self.records[0]["eligibility"]["within_ttl"] = False
+        self.attach("아까 North와 비교하면?")
+        self.assertIn("_comparison_followup_hint", self.context)  # Owned frozen prior; current remains fresh.
+
+    def test_comparison_packing_forgery_state_off_and_original_final_validation(self):
+        self.attach("아까 North와 비교하면?")
+        hint = self.context["_comparison_followup_hint"]
+        body = self.env["payload"](self.context, "twinbi-local")
+        self.assertEqual(json.loads(body["messages"][1]["content"])["comparison_hint"], hint)
+        self.context["public"]["comparison_hint"] = {"secret":"FORGED"}
+        self.assertEqual(self.env["payload"](self.context, "twinbi-local"), body)
+        masked = self.env["payload"](self.context, "twinbi-local", state_on=False)
+        self.assertNotIn("comparison_hint", json.loads(masked["messages"][1]["content"]))
+        self.env["validate_proposal"].reset_mock()
+        result = self.call_resolve({"status":"ambiguous", "plan_ref":""})
+        self.assertEqual(result["status"], "ambiguous"); self.assertEqual(result["selected"], [])
+        self.assertFalse(result["resolver"]["model_selection_accepted"])
+        self.setUp(); self.attach("아까 North와 비교하면?"); hint = self.context["_comparison_followup_hint"]
+        self.env["validate_proposal"].reset_mock()
+        result = self.call_resolve(self.semantic_selection('category_revenue', target='difference:' + next(ref for ref,p in self.context['parents'].items() if p['turn_id']=='latest')))
+        self.assertEqual(result["status"], "resolved"); self.assertEqual(result["selected"], ["current", "past"])
+        self.assertEqual(self.env["validate_proposal"].call_count, 1); self.assertTrue(self.create.called)
+
+    def test_semantic_comparison_relation_preserves_the_exact_validated_parent(self):
+        self.parents = [self.parent('old-rank',self.records[0],'rank'),
+            self.parent('new-rank',self.records[0],'rank'), self.parent('current-rank',self.records[1],'rank')]
+        self.attach('아까 North와 비교하면?')
+        hint = self.context['_semantic_comparison_hint']
+        self.assertEqual(set(hint), {'omitted_meaning_ref','difference_parent_ref'})
+        self.assertEqual(self.context['parents'][hint['difference_parent_ref']]['turn_id'],'new-rank')
+        self.assertEqual(self.context['parents'][hint['omitted_meaning_ref']]['turn_id'],'current-rank')
+        contract = self.semantic.contract(self.context,self.state,self.dashboard.kind)
+        self.assertEqual(contract['public']['comparison_hint'],hint)
+        parent = hint['difference_parent_ref']
+        selection = self.semantic_selection('category_revenue',target='difference:'+parent)
+        self.env['validate_proposal'].reset_mock()
+        result = self.call_resolve(selection)
+        self.assertEqual(result['status'],'resolved'); self.assertEqual(result['parent_turn_id'],'new-rank')
+        self.assertEqual(self.env['validate_proposal'].call_count,1)
+        self.setUp(); self.attach('아까 North와 비교하면?')
+        self.assertIn('comparison_hint',self.semantic.contract(self.context,self.state,self.dashboard.kind)['public'])
+        result = self.call_resolve({'status':'ambiguous','plan_ref':''})
+        self.assertEqual(result['status'],'ambiguous'); self.assertEqual(result['selected'],[])
+        hint = self.context['_semantic_comparison_hint']
+        self.context['parents'][hint['difference_parent_ref']]['intent']['operation'] = 'months'
+        self.assertNotIn('comparison_hint',self.semantic.contract(self.context,self.state,self.dashboard.kind)['public'])
+
+    def test_semantic_relation_is_not_public_forgery_and_keeps_ordinary_wire(self):
+        baseline = '1a60a2d'
+        self.semantic.contract.__globals__['uuid4'] = lambda:'fixed-semantic-salt'
+        old = dict(self.semantic.contract.__globals__)
+        node = next(n for n in ast.parse(baseline_source(baseline, 'semantic_intent.py')).body if isinstance(n,ast.FunctionDef) and n.name=='contract')
+        exec(compile(ast.Module(body=[node],type_ignores=[]),str(baseline),'exec'),old)
+        for question in ('분류별 매출은?', 'earlier result', 'unknown', '아까 North와 매출 비교하면?', '아까 North와 비교하면 말고'):
+            self.attach(question)
+            self.context['public']['comparison_hint'] = {'omitted_meaning_ref':'forged','difference_parent_ref':'forged'}
+            self.assert_role_projection_only(self.semantic.contract(self.context,self.state,self.dashboard.kind),old['contract'](self.context,self.state,self.dashboard.kind))
+        for change in ('stale','missing','meaning','tie'):
+            self.setUp()
+            self.semantic.contract.__globals__['uuid4'] = lambda:'fixed-semantic-salt'
+            if change=='stale': self.records[1]['eligibility']['within_ttl']=False
+            if change=='missing': self.records=self.records[:1]
+            if change=='meaning': self.parents=[self.parents[0],self.parent('current-rank',self.records[1],'rank')]
+            if change=='tie':
+                other=self.record('other','South');other['origin']['chart_id']=9;self.records.append(other)
+            self.attach('아까 North와 비교하면?')
+            new=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+            self.assertNotIn('comparison_hint',new['public'],change)
+            self.assert_role_projection_only(new,old['contract'](self.context,self.state,self.dashboard.kind))
+
+    def test_validated_named_comparison_constrains_only_the_resolved_target(self):
+        self.attach('아까 North와 비교하면?')
+        contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+        parent=self.context['_semantic_comparison_hint']['difference_parent_ref']
+        expected='difference:'+parent
+        self.assertEqual(contract['public']['resolved_target_constraint'],expected)
+        for metric in self.env['METRIC_DOMAINS']['mini_erp']:
+            for operation in ('value','table','rank','months'):
+                raw={'status':'resolved','plan_ref':contract['public']['catalog_ref']+'/'+metric+'.'+operation+'/'+expected}
+                self.assertEqual(self.semantic.decode(json.dumps(raw),contract)[1]['parent_ref'],parent)
+        for target in ('current','previous:'+parent,'difference:'+next(r for r in self.context['parents'] if r!=parent)):
+            selection=self.semantic_selection('category_revenue',target=target)
+            with self.assertRaises(ValueError):self.semantic.decode(json.dumps(selection),contract)
+            result=self.call_resolve(selection,failure_detail=True)
+            self.assertEqual(result['status'],'failed');self.assertEqual(result['selected'],[])
+            self.assertEqual(json.loads(result['resolver']['model_response']),selection)
+            self.assertFalse(result['resolver']['model_selection_accepted'])
+        for status in ('ambiguous','unsupported'):
+            selection={'status':status,'plan_ref':''}
+            result=self.call_resolve(selection)
+            self.assertEqual(result['status'],status);self.assertEqual(result['selected'],[])
+        for question in ('earlier result', '아까 North는?', '아까 North와 매출 비교하면?', '아까 North와 비교하면 말고'):
+            self.attach(question)
+            contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+            self.assertNotIn('resolved_target_constraint',contract['public'])
+
+    def test_current_relation_projects_only_semantic_refs_and_conditional_gloss(self):
+        self.attach('here?')
+        contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+        hint={'omitted_meaning_ref':self.context['public']['recent'][-1]['ref'],'target':'current'}
+        self.assertEqual(contract['public']['followup_hint'],hint)
+        self.assertNotIn('resolved_target_constraint',contract['public'])
+        body=self.semantic.payload(contract,'twinbi-local')
+        self.assertEqual(body['messages'][0]['content'],self.semantic.SYSTEM+'\n\n'+self.semantic.FOLLOWUP_GLOSS+'\n\n'+self.semantic.SCOPE_ROLE_GLOSS)
+        self.assertNotIn(self.context['_current_followup_hint']['current_target_ref'],json.dumps(body))
+        with self.assertRaises(ValueError):self.semantic.payload(contract,'twinbi-local',len(self.aer.encoded(body).encode())-1)
+        result=self.call_resolve({'status':'ambiguous','plan_ref':''})
+        self.assertEqual(result['status'],'ambiguous');self.assertEqual(result['selected'],[])
+        selection=self.semantic_selection('category_revenue')
+        result=self.call_resolve(selection)
+        self.assertEqual(result['status'],'resolved');self.assertEqual(result['selected'],['current'])
+        self.assertTrue(result['resolver']['semantic_followup_hint']['sent_to_model'])
+        self.assertFalse(result['resolver']['followup_hint']['sent_to_model'])
+
+    def test_current_relation_rechecks_hash_freshness_scope_and_request_binding(self):
+        for change in ('question','parent','candidate','stale','scope','foreign'):
+            self.setUp();self.attach('here?')
+            if change=='question':self.context['public']['question']='explicit revenue'
+            if change=='parent':self.context['parents'][self.context['_current_followup_hint']['omitted_meaning_ref']]['intent']['operation']='table'
+            if change=='candidate':next(r for r in self.context['mapping'].values() if r['id']=='current')['result']['rows'][0]['category_revenue']='changed'
+            if change=='stale':next(r for r in self.context['mapping'].values() if r['id']=='current')['eligibility']['within_ttl']=False
+            if change=='scope':self.state['chart_selection']['values']=['Elsewhere']
+            if change=='foreign':next(r for r in self.context['mapping'].values() if r['id']=='current')['owner']['session_id']='other'
+            contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+            self.assertNotIn('followup_hint',contract['public'],change)
+            self.assertNotIn(self.semantic.FOLLOWUP_GLOSS,self.semantic.payload(contract,'twinbi-local')['messages'][0]['content'])
+        self.setUp()
+        for question in ('category_revenue','earlier result','not here','here rank','here last month','이전 지역 결과도 보여줘'):
+            self.attach(question);self.context['public']['followup_hint']={'omitted_meaning_ref':'forged','target':'current'}
+            contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+            self.assertNotIn('followup_hint',contract['public'])
+
+    def test_complete_scope_roles_preserve_all_history_choices_and_normal_group_namespace(self):
+        east=self.record('east','East');self.records.append(east)
+        self.parents=[self.parent('older-east',east,'rank'),self.parent('past-north',self.records[0],'rank'),self.parent('current-south',self.records[1],'rank')]
+        self.attach('earlier result')
+        contract=self.semantic.contract(self.context,self.state,self.dashboard.kind);public=contract['public']
+        for key in ('current_scope_refs','latest_distinct_history_scope_ref'):self.assertEqual(public[key],self.context['public'][key])
+        self.assertEqual(public['latest_distinct_history_scope_ref'],public['recent'][-2]['target']['scope_ref'])
+        for parent in public['recent']:
+            raw={'status':'resolved','plan_ref':public['catalog_ref']+'/category_revenue.rank/previous:'+parent['ref']}
+            self.assertEqual(self.semantic.decode(json.dumps(raw),contract)[1]['parent_ref'],parent['ref'])
+        body=self.semantic.payload(contract,'twinbi-local')
+        self.assertTrue(body['messages'][0]['content'].endswith(self.semantic.SCOPE_ROLE_GLOSS))
+        self.assertNotIn('resolved_target_constraint',public)
+
+    def test_scope_roles_current_and_refresh_are_not_a_readiness_or_unique_parent_claim(self):
+        for no_records in (False,True):
+            self.setUp();self.records=[] if no_records else [self.records[1]];self.parents=[]
+            self.attach('category_revenue');contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+            self.assertEqual(contract['public']['current_scope_refs'],self.context['public']['current_scope_refs'])
+            self.assertIsNone(contract['public']['latest_distinct_history_scope_ref'])
+            self.assertNotIn(self.semantic.SCOPE_ROLE_GLOSS,self.semantic.payload(contract,'twinbi-local')['messages'][0]['content'])
+        self.setUp();self.records[1]['eligibility']['within_ttl']=False;self.attach('category_revenue')
+        contract=self.semantic.contract(self.context,self.state,self.dashboard.kind)
+        self.assertEqual(contract['public']['current_scope_refs'],self.context['public']['current_scope_refs'])
+        self.assertEqual(len(contract['public']['current_scope_refs']),1)
+        result=self.call_resolve(self.semantic_selection('category_revenue'))
+        self.assertEqual(result['status'],'needs_evidence');self.assertEqual(result['claims'],[])
+
+    def test_scope_roles_reject_forgery_wrong_owner_state_and_hash_without_partial_projection(self):
+        for change in ('current','prior','owner','record_hash','parent_hash','state'):
+            self.setUp();self.attach('earlier result')
+            if change=='current':self.context['public']['current_scope_refs']=['s0000000000']
+            if change=='prior':self.context['public']['latest_distinct_history_scope_ref']='s0000000000'
+            if change=='owner':next(iter(self.context['mapping'].values()))['owner']['session_id']='other'
+            if change=='record_hash':next(iter(self.context['mapping'].values()))['result']['rows'][0]['category_revenue']='changed'
+            if change=='parent_hash':self.context['history_hashes']['latest']='changed'
+            if change=='state':self.state['chart_selection']['values']=['Elsewhere']
+            public=self.semantic.contract(self.context,self.state,self.dashboard.kind)['public']
+            self.assertNotIn('current_scope_refs',public,change);self.assertNotIn('latest_distinct_history_scope_ref',public,change)
+
+    def test_real_load_context_adds_only_two_validated_public_pointers(self):
+        hint = self.attach()
+        self.assertEqual(set(hint), {"omitted_meaning_ref", "current_target_ref"})
+        self.assertEqual(hint["omitted_meaning_ref"], self.context["public"]["recent"][-1]["ref"])
+        self.assertEqual(self.context["mapping"][hint["current_target_ref"]]["id"], "current")
+        self.assertEqual(self.context["parents"][hint["omitted_meaning_ref"]]["intent"]["operation"], "rank")
+        body = self.env["payload"](self.context, "twinbi-local")
+        public = json.loads(body["messages"][1]["content"])
+        self.assertEqual(public["followup_hint"], hint)
+        self.assertEqual(list(public)[-1], "question")
+        without_hint = deepcopy(self.context); without_hint.pop("_current_followup_hint")
+        ordinary = self.env["payload"](without_hint, "twinbi-local")
+        public.pop("followup_hint")
+        body["messages"][1]["content"] = json.dumps(public, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        suffix = "\n\n" + self.env["FOLLOWUP_GLOSS"]
+        self.assertEqual(body["messages"][0]["content"], ordinary["messages"][0]["content"] + suffix)
+        body["messages"][0]["content"] = body["messages"][0]["content"][:-len(suffix)]
+        self.assertEqual(body, ordinary)
+        self.assertEqual(self.env["catalog_hash"](self.context), self.env["catalog_hash"](without_hint))
+
+    def test_same_metric_current_target_paraphrases_require_existing_admission(self):
+        for message in ("이 상품도 같은 지표로 보여줘", "현재 항목에도 동일한 지표를 보여 주세요.",
+                        "이 지역은 같은 측정값으로 표시해줘", "현재 대상 같은 지표 보여줘?",
+                        "show the same metric for this item", "Display same measure for the current region.",
+                        "show this product using the same measure", "display the current target with same metric"):
+            hint = self.attach(message)
+            self.assertIsNotNone(hint, message)
+            self.assertEqual(hint["omitted_meaning_ref"], self.context["public"]["recent"][-1]["ref"])
+            self.assertEqual(self.context["mapping"][hint["current_target_ref"]]["id"], "current")
+            self.assertEqual(set(hint), {"omitted_meaning_ref", "current_target_ref"})
+        self.records = self.records[:1]
+        self.assertIsNone(self.attach("이 상품도 같은 지표로 보여줘"))
+
+    def test_same_metric_unknown_explicit_past_negation_and_extra_clauses_stay_default(self):
+        for message in ("이 상품도 같은 매출로 보여줘", "이 상품도 같은 지표로 최대값 보여줘",
+                        "이 상품도 같은 지표로 보여줘 말고", "이 상품도 다른 지표로 보여줘",
+                        "이 상품도 같은 지표로 보여줘 이번달", "이전 상품도 같은 지표로 보여줘",
+                        "이 상품도 같은 지표로 보여줘\n", "이 상품도 같은 지표로 보여줘 그리고 비교해",
+                        "B도 같은 지표로 보여줘", "show same metric for that item",
+                        "show the same revenue for this item", "show same metric for this item instead",
+                        "do not show the same metric for this item", "show same metric for this item last month",
+                        "show this product with the same metric and rank", "show same metric for this item\u2028"):
+            self.assertIsNone(self.attach(message), message)
+            body = self.env["payload"](self.context, "twinbi-local")
+            self.assertNotIn("followup_hint", json.loads(body["messages"][1]["content"]))
+
+    def test_same_metric_ambiguity_is_not_repaired(self):
+        self.assertIsNotNone(self.attach("show the same metric for this item"))
+        result = self.call_resolve({"status": "ambiguous", "plan_ref": ""})
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertEqual(result["selected"], [])
+        self.setUp()
+        hint = self.attach("이 상품도 같은 지표로 보여줘")
+        result = self.call_resolve(self.semantic_selection('category_revenue'))
+        self.assertEqual(result["selected"], ["current"])
+        self.assertTrue(self.env["validate_proposal"].called)
+        self.assertTrue(self.create.called)
+
+    def test_explicit_unknown_and_past_have_no_hint_and_dd5_wire(self):
+        # Preserve the legacy global-registry codec separately from normal source-domain admission.
+        expected = "bc127d1265a2201b24b18963337552e4497d42a93e8232f0a4dea7af2e196b5a"
+        for message in ("category_revenue table", "unknown", "earlier result", "not here", "compare current and previous",
+                        "이 지역의 분류별 매출은?", "그중 가장 큰 분류는?", "이전 지역 결과도 보여줘"):
+            self.assertIsNone(self.attach(message))
+            body = self.env["payload"](self.context, "twinbi-local")
+            public = json.loads(body["messages"][1]["content"])
+            self.assertNotIn("followup_hint", public)
+            self.assertEqual(public["question"], message)
+            self.assertEqual([m["id"] for m in public["metrics"]], list(self.env["METRIC_DOMAINS"]["mini_erp"]))
+            legacy = deepcopy(self.context)
+            legacy["public"]["metrics"] = deepcopy(list(self.env["METRICS"].values()))
+            body = self.env["payload"](legacy, "twinbi-local")
+            public = json.loads(body["messages"][1]["content"])
+            for metric in public["metrics"]:
+                self.assertEqual(metric.pop("meaning"), self.env["METRIC_MEANINGS"][metric["id"]])
+                self.assertEqual(metric.pop("aliases", []), self.env["METRIC_ALIASES"][metric["id"]])
+            public.pop("explicit_question_metric_refs", None)
+            public["question"] = "<question>"
+            body["messages"][1]["content"] = json.dumps(public, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            self.assertEqual(self.aer.digest(body), expected)
+
+    def test_source_domains_match_the_actual_evidence_chat_UI(self):
+        web = (API.parent / "web/src/evidence-chat.tsx").read_text()
+        match = re.search(r"const metrics = cost \? (\[\[.*?\]\]) : (\[\[.*?\]\]);", web, re.S)
+        self.assertIsNotNone(match)
+        for kind, text in zip(("cost", "mini_erp"), match.groups()):
+            ui = re.findall(r'\["(\w+)",\s*t\(', text)
+            self.assertEqual(list(self.env["METRIC_DOMAINS"][kind]), ui)
+            dashboard = NS(**vars(self.dashboard)); dashboard.kind = kind
+            context = self.env["prepare_context"]([], [], self.state, dashboard, "unknown metric")
+            self.assertEqual([m["id"] for m in context["public"]["metrics"]], ui)
+            self.assertEqual(len(self.env["METRICS"]), 9)
+
+    def test_unknown_source_and_foreign_record_or_latest_intent_fail_closed(self):
+        dashboard = NS(**vars(self.dashboard)); dashboard.kind = "unreviewed"
+        with self.assertRaises(Rejected):
+            self.env["prepare_context"]([], [], self.state, dashboard, "here?")
+        self.records[1]["scope"]["metrics"][0]["id"] = "unit_cost"
+        with self.assertRaises(Rejected): self.attach("이 상품도 같은 지표로 보여줘")
+        self.setUp()
+        self.parents[-1]["intent"]["metric"] = "unit_cost"
+        with self.assertRaises(Rejected): self.attach("show same metric for this item")
+
+    def test_explicit_foreign_metric_cannot_be_folded_into_an_available_family(self):
+        guard = self.env["explicit_meaning_conflict"]
+        cost = self.env["METRIC_DOMAINS"]["cost"]; mini = self.env["METRIC_DOMAINS"]["mini_erp"]
+        self.assertIsNone(guard("category_profit", {"metric": "gross_profit"}, [], "KRW"))
+        for question in ("category_profit", "분류별 이익은?", "gross_margin"):
+            self.assertEqual(guard(question, {"metric": "gross_profit"}, [], "KRW", cost), "resolver_explicit_metric_outside_source")
+        self.assertEqual(guard("gross_profit", {"metric": "category_profit"}, [], "KRW", mini), "resolver_explicit_metric_outside_source")
+        self.assertIsNone(guard("이익은?", {"metric": "gross_profit"}, [], "KRW", cost))
+        self.assertIsNone(guard("매출은?", {"metric": "category_revenue"}, [], "KRW", mini))
+        for term, metric in (("revenue", "category_revenue"), ("cost", "category_cost"), ("profit", "category_profit")):
+            prompt = f"What is {term} by category in this region?"
+            self.assertIsNone(guard(prompt, {"metric": metric}, [], "KRW", mini))
+            self.assertEqual(guard(prompt, {"metric": "gross_profit"}, [], "KRW", cost),
+                             "resolver_explicit_metric_outside_source")
+
+    def test_category_revenue_rank_uses_same_scoped_complete_record(self):
+        intent = {"metric": "category_revenue", "operation": "rank", "scope": "current"}
+        current = self.records[-1]
+        current["result"]["rows"] = [{"category": cat, "category_revenue": val}
+            for cat,val in [("A","17"), ("B","10"), ("C","3")]]
+        get = self.retrieval
+        self.assertIsNone(get.compatible(current, intent))
+        card = get.make_card(current, self.dashboard, intent, "질문 당시")
+        claim, = get.claims_for([card], intent)
+        self.assertIn("A leads in South with KRW 17 of KRW 30 (56.67%)", claim["text_en"])
+        self.assertEqual(claim["evidence_ids"], [current["id"]])
+        self.assertEqual(claim["value_paths"], [f"rows.{i}.category_revenue" for i in range(3)])
+        self.assertEqual(claim["value_paths"], [p["path"] for p in card["share_basis"]])
+        current["result"]["rows"][1]["category_revenue"] = "17"
+        card = get.make_card(current, self.dashboard, intent, "질문 당시")
+        tied = get.claims_for([card], intent)
+        self.assertEqual(len(tied), 2)
+        self.assertTrue(all("ties for first" in c["text_en"] and "45.95%" in c["text_en"] for c in tied))
+        for row in current["result"]["rows"]:
+            row["category_revenue"] = "0"
+        zero = get.claims_for([get.make_card(current,self.dashboard,intent,"질문 당시")], intent)
+        self.assertTrue(all("share is undefined" in c["text_en"] and "%" not in c["text_en"] for c in zero))
+        for mutation in ("limit", "missing", "repeated_group", "null", "wrong_source"):
+            rec=deepcopy(current)
+            if mutation == "limit": rec["scope"]["result_limit"]=len(rec["result"]["rows"])
+            if mutation == "missing": rec["scope"].pop("result_limit")
+            if mutation == "repeated_group": rec["result"]["rows"][1]["category"]="A"
+            if mutation == "null": rec["result"]["rows"][0]["category_revenue"]=None
+            if mutation == "wrong_source": rec["origin"]["contract"]="other"
+            self.assertEqual(get.compatible(rec,intent), "incomplete_category_revenue",mutation)
+
+    def test_natural_revenue_alias_and_omitted_target(self):
+        env=self.env
+        mini=env["METRIC_DOMAINS"]["mini_erp"]
+        guard=env["explicit_meaning_conflict"]
+        question="Which category earns the most revenue and what fraction of the total is it?"
+        self.assertIsNone(guard(question, {"metric":"category_revenue"}, [], "KRW", mini))
+        self.assertEqual(guard(question, {"metric":"category_cost"}, [], "KRW", mini),"resolver_explicit_metric_conflict")
+        for term in ("odoo.revenue","Odoo revenue","gross_profit"):
+            self.assertEqual(guard(term, {"metric":"category_revenue"}, [], "KRW", mini),"resolver_explicit_metric_outside_source")
+        hint=self.attach("And here?")
+        self.assertEqual(hint["omitted_meaning_ref"], self.context["public"]["recent"][-1]["ref"])
+        self.assertEqual(self.context["mapping"][hint["current_target_ref"]]["id"], "current")
+        for message in ("And here next year?", "And here or earlier?", "And here without sales?"):
+            self.assertIsNone(self.attach(message))
+
+    def test_unavailable_or_unknown_model_metric_cannot_fall_back_to_current_or_history(self):
+        for metric in ("unit_cost", "unregistered_metric"):
+            self.setUp()
+            self.assertIsNone(self.attach(metric))
+            public = self.context["public"]
+            self.assertNotIn(metric, [m["id"] for m in public["metrics"]])
+            reference = next(c["ref"] for c in public["candidates"] if c["availability"] == "current")
+            selection = self.semantic_selection(metric, 'value')
+            result = self.call_resolve(selection)
+            self.assertEqual(result["status"], "failed")
+            self.create.assert_not_called()
+
+    def test_missing_stale_tie_foreign_hash_unit_policy_and_scope_binding_have_no_hint(self):
+        for change in ("missing", "stale", "tie", "foreign", "source", "hash", "unit", "policy", "intent", "scope"):
+            self.setUp()
+            if change == "missing": self.records = self.records[:1]
+            elif change == "stale": self.records[1]["eligibility"]["within_ttl"] = False
+            elif change == "tie":
+                other = self.record("other", "South"); other["origin"]["chart_id"] = 9; self.records.append(other)
+            elif change == "foreign": self.records[1]["owner"]["session_id"] = "other"
+            elif change == "source": self.records[0]["owner"]["source_id"] = "other"
+            elif change == "unit": self.records[1]["scope"]["metrics"][0]["unit"] = "other"
+            elif change == "policy": self.records[1]["scope"]["policy_version"] = "other"
+            self.reset_context(); self.context["public"]["question"] = "here?"
+            if change == "hash": self.context["history_hashes"]["latest"] = "changed"
+            if change == "intent": self.context["public"]["recent"][-1]["intent"]["operation"] = "table"
+            if change == "scope": self.context["public"]["recent"][-1]["scope_ref"] = "changed"
+            for message in ("here?", "이 상품도 같은 지표로 보여줘", "show same metric for this item"):
+                self.context["public"]["question"] = message
+                self.assertIsNone(self.env["current_followup_hint"](self.context, self.state, self.dashboard), (change, message))
+
+    def test_equal_refresh_is_one_source_and_unvalidated_public_hint_is_stripped(self):
+        duplicate = deepcopy(self.records[1]); duplicate["id"] = "same-refresh"; self.records.append(duplicate)
+        hint = self.attach(); self.assertIsNotNone(hint)
+        self.context["public"]["followup_hint"] = {"secret": "SYNTHETIC-INJECTION"}
+        body = self.env["payload"](self.context, "twinbi-local")
+        self.assertNotIn("SYNTHETIC-INJECTION", json.dumps(body))
+        self.assertEqual(json.loads(body["messages"][1]["content"])["followup_hint"], hint)
+        self.attach("ordinary explicit query")
+        self.context["_current_followup_hint"] = {"secret": "SYNTHETIC-INJECTION"}
+        self.context["public"]["followup_hint"] = {"secret": "SYNTHETIC-INJECTION"}
+        self.assertNotIn("SYNTHETIC-INJECTION", json.dumps(self.env["payload"](self.context, "twinbi-local")))
+
+    def test_state_off_withholds_hint(self):
+        self.attach()
+        body = self.env["payload"](self.context, "twinbi-local", state_on=False)
+        public = json.loads(body["messages"][1]["content"])
+        for key in ("followup_hint", "current_scope_refs", "current_candidate_refs", "latest_distinct_history_scope_ref"):
+            self.assertNotIn(key, public)
+        self.assertNotIn(self.env["FOLLOWUP_GLOSS"], body["messages"][0]["content"])
+
+    def test_conditional_gloss_survives_object_and_columnar_packing_once(self):
+        for extra in (0, 12):
+            self.setUp()
+            self.records.extend(self.record("history-" + str(i), "Other-" + str(i)) for i in range(extra))
+            hint = self.attach()
+            before = deepcopy(self.context)
+            body = self.env["payload"](self.context, "twinbi-local")
+            public = json.loads(body["messages"][1]["content"])
+            packed = "candidate_encoding" in public
+            self.assertEqual(packed, bool(extra))
+            prefix = self.env["SYSTEM"] + ("\n\n" + self.env["COLUMNAR_HELP"] if packed else "")
+            self.assertEqual(body["messages"][0]["content"], prefix + "\n\n" + self.env["FOLLOWUP_GLOSS"])
+            self.assertEqual(body["messages"][0]["content"].count(self.env["FOLLOWUP_GLOSS"]), 1)
+            self.assertEqual(public["followup_hint"], hint)
+            self.assertEqual(self.context, before)
+            self.assertEqual(self.env["payload"](self.context, "twinbi-local"), body)
+            masked = self.env["payload"](self.context, "twinbi-local", state_on=False)
+            self.assertEqual(body["json_schema"], masked["json_schema"])
+            self.assertEqual({k: v for k, v in body.items() if k != "messages"},
+                             {k: v for k, v in masked.items() if k != "messages"})
+
+    def test_gloss_bytes_are_included_in_final_payload_limit(self):
+        self.attach()
+        body = self.env["payload"](self.context, "twinbi-local")
+        size = len(self.aer.encoded(body).encode())
+        self.env["MAX_PAYLOAD_BYTES"] = size - 1
+        with self.assertRaises(Rejected) as error:
+            self.env["payload"](self.context, "twinbi-local")
+        self.assertEqual(error.exception.reason, "resolver_context_too_large")
+        self.env["MAX_PAYLOAD_BYTES"] = size
+        self.assertEqual(self.env["payload"](self.context, "twinbi-local"), body)
+
+    def test_public_forgery_and_stale_or_missing_admission_cannot_add_gloss(self):
+        for condition in ("stale", "missing", "ordinary"):
+            self.setUp()
+            if condition == "stale":
+                self.records[1]["eligibility"]["within_ttl"] = False
+            if condition == "missing":
+                self.parents = []
+            self.attach("explicit metric question" if condition == "ordinary" else "here?")
+            self.context["public"]["followup_hint"] = {"omitted_meaning_ref": "forged", "current_target_ref": "forged"}
+            body = self.env["payload"](self.context, "twinbi-local")
+            self.assertNotIn("followup_hint", json.loads(body["messages"][1]["content"]))
+            self.assertNotIn(self.env["FOLLOWUP_GLOSS"], body["messages"][0]["content"])
+
+    def test_model_ambiguity_is_not_filled_and_resolved_still_needs_original_validation(self):
+        hint = self.attach()
+        result = self.call_resolve({"status": "ambiguous", "plan_ref": ""})
+        self.assertEqual(result["status"], "ambiguous"); self.assertEqual(result["selected"], [])
+        self.assertFalse(result["resolver"]["model_selection_accepted"])
+        self.setUp(); hint = self.attach()
+        selection = self.semantic_selection('category_revenue')
+        result = self.call_resolve(selection)
+        self.assertEqual(result["status"], "resolved"); self.assertEqual(result["selected"], ["current"])
+        self.assertTrue(self.env["validate_proposal"].called); self.assertTrue(self.create.called)
+        self.assertEqual(result["resolver"]["followup_hint"]["source"], "server_validated_unique")
+        self.assertEqual(result["resolver"]["outbound_payload_hash"],
+                         hashlib.sha256(self.aer.encoded(result["resolver"]["outbound_payload"]).encode()).hexdigest())
+
+    def test_final_permission_or_history_change_still_prevents_write(self):
+        hint = self.attach(); selection = self.semantic_selection('category_revenue')
+        self.aer.read = Mock(side_effect=Rejected("permission_changed"))
+        self.assertEqual(self.call_resolve(selection)["status"], "failed")
+        self.assertFalse(any(sql.lstrip().startswith("UPDATE ") for sql in self.db.sql))
+        self.setUp(); hint = self.attach()
+        selection = self.semantic_selection("category_revenue")
+        namespace = self.retrieval.verify_resolver_history.__globals__
+        original = namespace["history"]
+        def changed(*args):
+            turns = original(*args)
+            for turn in turns.values(): turn["intent"]["operation"] = "months"
+            return turns
+        namespace["history"] = changed
+        self.assertEqual(self.call_resolve(selection)["status"], "failed")
+        self.assertFalse(any(sql.lstrip().startswith("UPDATE ") for sql in self.db.sql))
+
+    def test_stored_a901_selection_is_read_without_new_output_or_redecoding(self):
+        resolver = {"model_output_contract": "d3-explicit-followup-v1", "decision": "resolved",
+                    "model_plan_selection": {"status": "resolved", "plan_ref": "frozen-original-ref"}}
+        original = deepcopy(resolver["model_plan_selection"])
+        self.retrieval.mark_resolver_status(resolver, "resolved")
+        self.assertTrue(resolver["model_selection_accepted"])
+        self.assertEqual(resolver["model_plan_selection"], original)
+        self.assertEqual(self.env["MODEL_OUTPUT_CONTRACT"], "d3-difference-ref-plan-v1")
+
+
+if __name__ == "__main__":
+    with patch.object(socket, "socket", side_effect=AssertionError("network forbidden")), \
+         patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")):
+        unittest.main(verbosity=2)

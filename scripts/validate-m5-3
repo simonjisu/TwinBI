@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""V24 public localhost session contract; destructive tests use disposable sessions."""
+from copy import copy
+from http.cookiejar import CookieJar
+from html.parser import HTMLParser
+import json
+import sys
+from urllib.error import HTTPError
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+from local_validation import expire_session
+
+BASE = sys.argv[1].rstrip("/")
+
+
+class Client:
+    def __init__(self):
+        self.cookies = CookieJar()
+        self.opener = build_opener(HTTPCookieProcessor(self.cookies))
+
+    def request(self, path, method="GET", body=None, headers=None):
+        raw = None if body is None else json.dumps(body).encode()
+        call = Request(BASE + path, data=raw, headers=headers or {}, method=method)
+        try:
+            response = self.opener.open(call, timeout=30)
+        except HTTPError as error:
+            response = error
+        with response:
+            raw = response.read().decode()
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = raw
+            return response.code, payload
+
+
+class Page(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.csrf = None
+        self.iframes = 0
+        self.scripts = []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "input" and attrs.get("id") == "csrf_token":
+            self.csrf = attrs.get("value")
+        if tag == "iframe":
+            self.iframes += 1
+        if tag == "script" and attrs.get("src"):
+            self.scripts.append(attrs["src"])
+
+
+first, second = Client(), Client()
+for route in ("/chat/", "/sources/"):
+    code, html = first.request(route)
+    assert code == 200 and Page(html).iframes == 0, route
+    for asset in Page(html).scripts:
+        code, js = first.request(asset)
+        assert code == 200 and "Continue with SSO" not in js and "/auth/login" not in js
+
+code, session = first.request("/api/session?fixture=beta&user_id=user_beta")
+assert code == 200 and session["workspace_id"] == "ws_alpha"
+code, repeated = first.request("/api/session", headers={"X-Proxy-Remote-User": "user_beta", "Remote-User": "user_beta"})
+assert code == 200 and repeated == session, "browser identity was trusted or session rotated"
+dashboard = session["dashboard"]["superset_dashboard_id"]
+code, html = second.request(f"/superset/dashboard/{dashboard}/")
+assert code == 200 and "Mini ERP v1" in html and Page(html).csrf and Page(html).iframes == 0, "fresh BI needed login"
+code, other = second.request("/api/session")
+assert code == 200 and other["session_id"] != session["session_id"]
+path = f"/api/workspaces/ws_alpha/sessions/{session['session_id']}/dashboards/{dashboard}/state"
+assert first.request(path)[0] == 200
+assert second.request(path)[0] == 404, "foreign browser state leaked"
+assert first.request("/api/workspaces/ws_beta/sources")[0] == 404
+
+source = "/api/workspaces/ws_alpha/sources/postgresql"
+for csrf in (None, "wrong"):
+    headers = {} if csrf is None else {"X-TwinBI-CSRF": csrf}
+    assert first.request(source, "POST", {}, headers)[0] == 403
+assert first.request(source, "POST", {}, {"X-TwinBI-CSRF": session["csrf_token"], "Content-Type": "application/json"})[0] == 422
+for route in ("/api/session", "/chat/", f"/superset/dashboard/{dashboard}/", source):
+    assert first.request(route, headers={"Origin": "http://attacker.invalid"})[0] == 403
+    assert first.request(route, headers={"Host": "attacker.invalid"})[0] == 403
+for route in ("/auth/login", "/auth/callback", "/oidc/.well-known/openid-configuration", "/internal/bi-session", "/internal/gateway-auth", "/login/", "/api/local-sessions"):
+    assert first.request(route)[0] == 404, route
+
+code, html = first.request(f"/superset/dashboard/{dashboard}/")
+old_csrf = Page(html).csrf
+old = Client()
+for cookie in first.cookies:
+    old.cookies.set_cookie(copy(cookie))
+assert first.request("/api/logout", "POST", headers={"X-TwinBI-CSRF": session["csrf_token"]})[0] == 200
+assert old.request("/api/agent/status")[0] == 401, "revoked session remained active"
+code, renewed = first.request("/api/session")
+assert code == 200 and renewed["session_id"] != session["session_id"]
+# Even a transplanted old Superset cookie cannot carry its session/CSRF into a new analysis.
+for cookie in old.cookies:
+    if cookie.name == "session":
+        first.cookies.set_cookie(copy(cookie))
+code, _ = first.request(
+    f"/api/v1/dashboard/{dashboard}/filter_state?tab_id=1", "POST", {"value": "{}"},
+    {"Content-Type": "application/json", "Origin": BASE, "X-CSRFToken": old_csrf},
+)
+assert code in {401, 403}, "unsafe request reused a transplanted BI session"
+code, html = first.request(f"/superset/dashboard/{dashboard}/")
+assert code == 200 and Page(html).csrf != old_csrf, "BI session was not rebound"
+assert first.request(path)[0] == 404, "new analysis read old session"
+stream_path = f"/api/workspaces/ws_alpha/sessions/{renewed['session_id']}/dashboards/{dashboard}/state/events"
+with first.opener.open(BASE + stream_path, timeout=3) as stream:
+    while stream.readline().strip():
+        pass
+    expire_session(renewed["session_id"])
+    assert stream.read(1) == b"", "expired session retained its open state stream"
+assert first.request("/api/agent/status")[0] == 401, "expired session remained active"
+code, html = first.request(f"/superset/dashboard/{dashboard}/")
+assert code == 200 and "Mini ERP v1" in html, "expired session could not reopen BI"
+code, recovered = first.request("/api/session")
+assert code == 200 and recovered["session_id"] != renewed["session_id"]
+print("V24 localhost direct Chat/Sources/BI, auto session, isolation, CSRF, origin/host, closed OIDC, reset and BI rebinding passed")

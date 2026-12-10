@@ -1,0 +1,29 @@
+slice_name: Revenue by region
+viz_type: pie
+params:
+  adhoc_filters: []
+  annotation_layers: []
+  color_scheme: supersetColors
+  datasource: 1__table
+  donut: false
+  granularity_sqla: sale_date
+  groupby: [region]
+  innerRadius: 30
+  label_line: true
+  label_type: key
+  labels_outside: true
+  metric: sum_revenue
+  number_format: SMART_NUMBER
+  outerRadius: 70
+  queryFields: {groupby: groupby, metric: metrics}
+  row_limit: 100
+  show_labels: true
+  show_legend: true
+  time_range: No filter
+  url_params: {}
+  viz_type: pie
+query_context: >-
+  {"datasource":{"id":1,"type":"table"},"force":false,"queries":[{"filters":[],"columns":["region"],"metrics":["sum_revenue"],"row_limit":100,"order_desc":true}],"result_format":"json","result_type":"full"}
+uuid: a9b4aee2-192d-4186-b909-0f0e80442f2f
+dataset_uuid: 982d8f00-acde-4bd1-9463-50e1d09ecbcb
+version: 1.0.0

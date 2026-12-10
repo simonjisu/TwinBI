@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+from html.parser import HTMLParser
+import sys
+from urllib.error import HTTPError
+from urllib.parse import urljoin
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+
+BASE = sys.argv[1].rstrip("/")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class Assets(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+        self.iframes = 0
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "script" and values.get("src"):
+            self.scripts.append(values["src"])
+        if tag == "iframe":
+            self.iframes += 1
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, file_pointer, code, message, headers, url):
+        return None
+
+
+def page(path):
+    with urlopen(BASE + path, timeout=20) as response:
+        require(response.status == 200, f"GET {path}: {response.status}")
+        body = response.read().decode()
+    parser = Assets()
+    parser.feed(body)
+    require("<title>TwinBI</title>" in body, f"GET {path}: wrong app shell")
+    require(parser.scripts, f"GET {path}: app asset missing")
+    require(parser.iframes == 0, f"GET {path}: iframe found")
+    return parser.scripts
+
+
+def redirect(path, expected):
+    try:
+        build_opener(NoRedirect()).open(Request(BASE + path), timeout=20)
+    except HTTPError as error:
+        require(error.code == 302, f"GET {path}: expected 302, got {error.code}")
+        observed = urljoin(BASE + "/", error.headers["Location"])
+        require(observed == expected, f"GET {path}: wrong redirect {observed}")
+        return
+    raise RuntimeError(f"GET {path}: redirect missing")
+
+
+chat_assets = page("/chat/")
+source_assets = page("/sources/")
+require(chat_assets == source_assets, "routes do not use one product shell")
+redirect("/chat", BASE + "/chat/")
+redirect("/chat?fixture=beta", BASE + "/chat/?fixture=beta")
+redirect("/sources", BASE + "/sources/")
+redirect("/sources?fixture=beta", BASE + "/sources/?fixture=beta")
+
+print("M5.1 product shell direct-route and no-iframe validation passed")

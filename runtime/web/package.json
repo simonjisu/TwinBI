@@ -1,0 +1,22 @@
+{
+  "name": "twinbi-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types validate-editor.mjs && node --experimental-strip-types validate-language.mjs",
+    "build": "tsc --noEmit && vite build",
+    "start": "vite preview --configLoader native --host 0.0.0.0 --port 5173"
+  },
+  "dependencies": {
+    "@xyflow/react": "12.11.6",
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.10",
+    "@types/react-dom": "19.1.7",
+    "typescript": "5.9.2",
+    "vite": "7.3.6"
+  }
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 0 ]; then
+    echo 'Usage: ./scripts/validate-workflow-runner (local synthetic runtime only)' >&2
+    exit 64
+fi
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+env -u TWINBI_PROJECT_NAME -u COMPOSE_PROJECT_NAME -u POSTGRES_PASSWORD -u WEB_PORT -u ODOO_COST_PORT \
+    docker compose --env-file "$root/runtime/.env" -f "$root/runtime/compose.yaml" exec -T api python validate_w3.py

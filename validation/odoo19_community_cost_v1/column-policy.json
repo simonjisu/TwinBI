@@ -1,0 +1,23 @@
+{
+  "status": "E1 proposal only; E2 owns and independently validates all grants, RLS and projection SQL",
+  "grain": "posted out_invoice product line; sum approved expense-account cogs via cogs_origin_id",
+  "projection_fields": ["company_id", "company", "accounting_date", "product", "currency", "unit", "quantity", "revenue", "cost"],
+  "minimum_raw_candidates": {
+    "account_move": ["id", "company_id", "currency_id", "move_type", "state", "date", "invoice_date"],
+    "account_move_line": ["id", "move_id", "company_id", "currency_id", "display_type", "product_id", "product_uom_id", "quantity", "balance", "account_id", "cogs_origin_id"],
+    "res_company": ["id", "name", "currency_id", "chart_template", "cost_method", "inventory_valuation", "inventory_period", "hard_lock_date", "account_stock_valuation_id", "expense_account_id", "account_stock_journal_id"],
+    "product_product": ["id", "product_tmpl_id", "default_code"],
+    "product_template": ["id", "company_id", "categ_id", "uom_id", "type", "is_storable"],
+    "product_category": ["id", "property_cost_method", "property_valuation"],
+    "res_currency": ["id", "name"],
+    "uom_uom": ["id", "relative_factor", "relative_uom_id"],
+    "account_account": ["id", "code_store", "account_type"],
+    "account_journal": ["id", "company_id", "code"]
+  },
+  "limitations": [
+    "The full E2 semantic gate must independently establish completed-period and unbilled/unfinished-order evidence; hard_lock_date alone does not prove completeness.",
+    "Stock and purchase/sale lineage belongs to validation evidence, not automatic model egress.",
+    "Do not grant ir_config_parameter, partner names/addresses, chatter, auth fields or ERP writer credentials.",
+    "Company-dependent category properties must be resolved for the approved company, never another company's JSON value."
+  ]
+}

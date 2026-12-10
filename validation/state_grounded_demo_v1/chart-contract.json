@@ -1,0 +1,66 @@
+{
+  "version": "state_grounded_chart_contract_v1",
+  "product_baseline": "da12b9a",
+  "status": "D0_input_contract_not_implemented_AER_or_payload_policy",
+  "binding": "Resolve numeric IDs from this project's manifests; verify workspace, dashboard membership, dataset UUID, source and pinned chart/query expressions. Names alone do not authorize evidence.",
+  "supported": [
+    {
+      "oracle_source": "cost_profit",
+      "chart": "상품별 수익성 · 선택 월",
+      "renderer": "table",
+      "columns": ["product"],
+      "metrics": {
+        "gross_profit": {"label": "매출총이익 (KRW)", "expression": "SUM(gross_profit)", "unit": "KRW"},
+        "margin_ratio": {"label": "마진율", "expression": "SUM(gross_profit)/NULLIF(SUM(revenue),0)", "unit": "ratio", "display_percent_multiplier": "100"},
+        "unit_cost": {"label": "가중 단위원가 (KRW/ea)", "expression": "SUM(cogs)/NULLIF(SUM(quantity),0)", "unit": "KRW/ea"}
+      },
+      "filters": "Explicit product IN A or B and one closed invoice_month; pin query and form_data filters to accepted normalization v3."
+    },
+    {
+      "oracle_source": "cost_months",
+      "chart": "상품·월별 수량 / 원가 / 단위원가 · 전체 완결월",
+      "renderer": "table",
+      "columns": ["invoice_month", "product"],
+      "metrics": {
+        "quantity": {"label": "수량 (ea)", "expression": "SUM(quantity)", "unit": "ea"},
+        "cogs": {"label": "판매원가 (KRW)", "expression": "SUM(cogs)", "unit": "KRW"},
+        "unit_cost": {"label": "가중 단위원가 (KRW/ea)", "expression": "SUM(cogs)/NULLIF(SUM(quantity),0)", "unit": "KRW/ea"}
+      },
+      "filters": "Product only; invoice_month filter is excluded by registered dashboard scope. Preserve individual returned months, never label whole response February-only."
+    },
+    {
+      "oracle_source": "mini_category",
+      "chart": "Category revenue and margin",
+      "renderer": "table",
+      "columns": ["category"],
+      "metrics": {"category_revenue": {"label": "sum_revenue", "expression": "SUM(revenue)", "unit": "KRW"}},
+      "filters": "Exact registered pie-to-category link with matching region IN in query and form_data; no time filter means all fixture dates. Preserve clear/all separately from NULL or empty region."
+    }
+  ],
+  "unsupported": ["filter-option queries", "raw samples", "unregistered charts", "hover", "cost chart clicks", "arbitrary SQL", "multiple queries", "post-processed line and pie results"],
+  "response": {
+    "observed_envelope": "HTTP 200 application/json; result array containing data, colnames, coltypes, status, error, rowcount, query and cache metadata",
+    "acceptance_target": "Exactly one successful aggregate result; pinned columns and metric types, finite decimal or explicitly undefined null, no result error; never trust browser-supplied values.",
+    "max_request_bytes": 1048576,
+    "max_evidence_response_bytes": 1048576,
+    "max_rows": 500,
+    "baseline_limit": "Request cap exists. Bounded response/evidence admission is D1 work; do not claim the current forwarding response.read() has a byte cap.",
+    "association": "Bind response to its exact request and source/binding fingerprint before forwarding; derive scope from validated query, not whichever canonical revision is newest on arrival. Late A cannot become current B."
+  },
+  "freshness": {
+    "current_max_age_seconds": 300,
+    "timestamp": "Use validated queried_dttm as original query time; retain cached_dttm/is_cached separately. Missing, invalid or future query time cannot establish current freshness.",
+    "cache": "Observed Superset cache_timeout is 86400 and is_cached/cached_dttm may be null. That timeout is not TwinBI's reuse deadline; null is not proof of an uncached query.",
+    "history": "Explicit owned historical evidence preserves original scope, values and query time; label it historical and recheck current read permission. It is never a fresh-current fallback.",
+    "baseline_limit": "No AER freshness enforcement exists yet. D1 implements this admission contract; source freshness between separate queries is not a shared database snapshot."
+  },
+  "D3_input_decision": {
+    "status": "Planner target input allowlist only; implementation and outbound capture still required at D3",
+    "current_payload": "Current user question plus fixed router instructions only, unchanged at D0.",
+    "allowed_target": ["developer-authored metric/operation labels and units", "opaque owned candidate and scope references", "server-validated current/history references", "up to three completed turns' approved user text and typed intent references"],
+    "denied_by_default": ["DB-derived product/region/category names", "raw filter values", "chart descriptions", "raw SQL", "chart result numbers", "previous numeric answer text", "credential", "identifier/sensitive fields", "oracle/gold fields"],
+    "opaque_scope": "Keep token-to-DB-value mapping on server. Approved metadata is not approval to send numeric results. The state-off control also removes current/history hints that reveal the current target.",
+    "numeric_policy": "Existing allowlist, sensitive/identifier deny and real per-output-group cohort >=5 remain mandatory, including localhost. A February 2, B February 1 and Mini ERP category groups do not qualify; separate five-row total199 is evaluator-only positive."
+  },
+  "live_evidence": "Planner records actual project IDs, request/response hashes, query/cache timestamps and browser/API observations separately in docs/plan/demo.md; this file is not a successful capture."
+}

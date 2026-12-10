@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Offline registration ownership tests. No network, source DB or credential reads."""
+import asyncio
+from copy import deepcopy
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from uuid import UUID, uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime/api"))
+import app
+from odoo_registration import recovery_receipt, verify_registration
+from source_policy import SourceRejected
+
+
+class RegistrationChecks(unittest.TestCase):
+    def setUp(self):
+        self.body = SimpleNamespace(source_id=None, name="Cost", host="localhost", port=5432, database="erp",
+            username="reader", password="private-test-only", sslmode="verify-full", schema_name="public",
+            table_name="cost_view", mapping_id="cost", company_id=1, company_name="Test", scope_proof="database_rls")
+        self.inspection = dict(status="validated", hostaddr="127.0.0.1", principal="reader", mapping_id="cost",
+            company_id=1, company_name="Test", scope_proof="database_rls", schema_hash="schema", module_hash="module",
+            visible_scope={"companies": [1]}, view_equivalent=True, reasons=[], dataset_schema_fingerprint="columns",
+            estimated_rows=5, relation_bytes=100, columns=[])
+        self.receipt = dict(workspace_id="ws_alpha", source_id="ded9e0cc-7478-44e9-aa87-db06fd9482ea",
+            kind="odoo19", status="ready", name="Cost", host="localhost", hostaddr="127.0.0.1", port=5432,
+            database="erp", username="reader", query_principal="reader", sslmode="verify-full", superset_database_id=1,
+            dataset=dict(dataset_id="8d043e34-9b38-490b-8fc2-a323a5cf1bb6", schema="public", table="cost_view",
+                         superset_dataset_id=1, schema_fingerprint="columns"),
+            mapping={key: self.inspection[key] for key in ("status", "mapping_id", "company_id", "company_name",
+                         "scope_proof", "schema_hash", "module_hash", "visible_scope", "view_equivalent", "reasons")})
+        self.extra = {"engine_params": {"connect_args": {"hostaddr": "127.0.0.1", "sslmode": "verify-full",
+            "sslrootcert": "/operator/ca.pem", "options": "-c default_transaction_read_only=on -c statement_timeout=5000"}}}
+        self.payload = {"extra": json.dumps(self.extra)}
+        self.database = dict(id=1, uuid=str(uuid4()), masked_encrypted_extra=None, impersonate_user=False, allow_file_upload=False, database_name="twinbi_ws_alpha_ded9e0cc7478",
+            sqlalchemy_uri="postgresql+psycopg2://reader:XXXXXXXXXX@localhost:5432/erp?sslmode=verify-full",
+            extra=json.dumps(self.extra), expose_in_sqllab=False, allow_ctas=False, allow_cvas=False, allow_dml=False)
+        self.dataset = dict(id=1, catalog=None, sql=None, uuid=str(uuid4()), schema="public", table_name="cost_view",
+                            database={"id": 1, "uuid": self.database["uuid"]})
+        self.receipt["superset_database_uuid"] = self.database["uuid"]
+        self.receipt["dataset"]["superset_uuid"] = self.dataset["uuid"]
+        self.payload["sqlalchemy_uri"] = self.database["sqlalchemy_uri"]
+        self.receipt["binding"] = dict(source_id=self.receipt["source_id"], dataset_id=self.receipt["dataset"]["dataset_id"],
+                 superset_dataset_id=1, database_id=1, dataset_uuid=self.dataset["uuid"], schema_fingerprint="columns")
+
+    def verify(self):
+        return verify_registration(self.receipt, "ws_alpha", self.body, self.inspection, self.database, self.dataset, self.payload)
+
+    def test_exact_match_and_repeat_are_immutable(self):
+        before = deepcopy((self.receipt, self.inspection, self.database, self.dataset))
+        expected = (UUID(self.receipt["source_id"]), UUID(self.receipt["dataset"]["dataset_id"]))
+        self.assertEqual(self.verify(), expected)
+        self.assertEqual(self.verify(), expected)
+        self.assertEqual(before, (self.receipt, self.inspection, self.database, self.dataset))
+
+    def test_each_binding_mismatch_rejected(self):
+        changes = [("workspace_id", "other"), ("host", "other"), ("port", 5555), ("database", "other"),
+                   ("username", "other"), ("sslmode", "disable"), ("hostaddr", "127.0.0.2"),
+                   ("query_principal", "other"), ("source_id", str(uuid4())), ("superset_database_id", 2)]
+        for key, value in changes:
+            with self.subTest(key=key):
+                original = self.receipt[key]
+                self.receipt[key] = value
+                with self.assertRaises((SourceRejected, KeyError)):
+                    self.verify()
+                self.receipt[key] = original
+        for target, key, value in [(self.receipt["dataset"], "schema", "other"),
+                (self.receipt["dataset"], "table", "other"), (self.receipt["dataset"], "superset_dataset_id", 2),
+                (self.receipt["mapping"], "company_id", 2), (self.receipt["mapping"], "scope_proof", "other"),
+                (self.receipt["mapping"], "visible_scope", {"companies": [1, 2]}),
+                (self.receipt["mapping"], "schema_hash", "changed"), (self.database, "allow_dml", True),
+                (self.dataset, "database", {"id": 2}), (self.database, "sqlalchemy_uri", "postgresql://reader:x@other/erp")]:
+            with self.subTest(key=key, value=value):
+                original = target[key]
+                target[key] = value
+                with self.assertRaises((SourceRejected, KeyError)):
+                    self.verify()
+                target[key] = original
+
+    def test_catalog_must_resolve_to_the_same_postgres_database(self):
+        for catalog in (None, "", self.body.database):
+            with self.subTest(catalog=catalog), patch.dict(self.dataset, catalog=catalog):
+                self.assertEqual(self.verify()[0], UUID(self.receipt["source_id"]))
+        with patch.dict(self.dataset, catalog="other_db"), self.assertRaises(SourceRejected):
+            self.verify()
+
+    def test_connection_override_rejected(self):
+        extra = deepcopy(self.extra)
+        extra["engine_params"]["connect_args"]["user"] = "admin"
+        self.database["extra"] = json.dumps(extra)
+        with self.assertRaises(SourceRejected):
+            self.verify()
+
+    def test_uuid_replacement_and_unsafe_database_settings(self):
+        changes = [(self.receipt, "source_id", "ded9e0cc-7478-4fff-8000-000000000000"),
+                   (self.dataset, "uuid", str(uuid4())), (self.dataset, "sql", "select 1"),
+                   (self.database, "uuid", str(uuid4())), (self.database, "impersonate_user", True),
+                   (self.database, "ssh_tunnel", {"host": "other"}),
+                   (self.database, "masked_encrypted_extra", '{"connection":"other"}')]
+        for obj, key, value in changes:
+            with self.subTest(key=key):
+                with patch.dict(obj, {key: value}), self.assertRaises(SourceRejected):
+                    self.verify()
+
+    def test_unverified_receipt_cannot_restore_orphans(self):
+        for key in ("binding", "superset_database_uuid"):
+            with self.subTest(key=key), patch.dict(self.receipt, {}, clear=False):
+                self.receipt.pop(key)
+                ns, client, _ = self.integration()
+                with self.assertRaises(SourceRejected):
+                    ns["provision_odoo"]("ws_alpha", self.body)
+                client.create_database.assert_not_called()
+
+    def test_client_reads_connection_details(self):
+        from superset_client import SupersetClient
+        client = SupersetClient("http://localhost")
+        with patch.object(client, "_request", return_value={"result": {"id": 1}}) as call:
+            self.assertEqual(client.get_database(1), {"id": 1})
+            self.assertEqual(call.call_args.args[:2], ("GET", "/api/v1/database/1/connection"))
+
+    def test_client_rejects_malformed_dataset_lookup_before_creates(self):
+        from superset_client import SupersetClient, SupersetError
+        client = SupersetClient("http://unused.invalid")
+        for payload in ({}, {"result": None}, {"result": {}}, {"result": ""}):
+            with self.subTest(payload=payload), patch.object(client, "_request", return_value=payload), \
+                    self.assertRaises(SupersetError):
+                client.datasets_for_table("cost_view")
+        with patch.object(client, "_request", return_value={"result": []}):
+            self.assertEqual(client.datasets_for_table("cost_view"), [])
+
+    def test_optional_source_assertion_cannot_select_unrelated_registration(self):
+        ns, client, _ = self.integration()
+        self.body.source_id = uuid4()
+        with self.assertRaises(SourceRejected):
+            ns["provision_odoo"]("ws_alpha", self.body)
+        self.assertEqual(client.mock_calls, [])
+
+    def integration(self, *, existing=False, fail_insert=False, locked=True):
+        client = Mock()
+        client.get_database.return_value = self.database
+        client.get_dataset.return_value = self.dataset
+        execute = Mock()
+        def query(sql, values=None):
+            if "pg_try_advisory" in sql:
+                row = (locked,)
+            elif sql.startswith("SELECT hostaddr"):
+                row = (IPv4Address("127.0.0.1"), "verify-full", "reader", 1)
+            elif sql.startswith("SELECT source"):
+                row = (self.receipt["source_id"],) if existing or "source.source_id" in sql else None
+            elif fail_insert:
+                raise RuntimeError("synthetic insert rollback")
+            else:
+                row = None
+            return SimpleNamespace(fetchone=lambda: row)
+        execute.side_effect = query
+        connection = Mock()
+        connection.execute = execute
+        connection.__enter__ = Mock(return_value=connection)
+        connection.__exit__ = Mock(return_value=False)
+        connect = Mock(return_value=connection)
+        substitutions = dict(connect=connect, SOURCE_SELECT="SELECT source",
+            source_view=lambda _: deepcopy(self.receipt), recovery_receipt=Mock(return_value=deepcopy(self.receipt)),
+            COST_VIEW="cost_view", COST_MAPPING="cost", inspect_cost_mapping=Mock(return_value=self.inspection),
+            superset_database_payload=Mock(return_value=self.payload), control_client=lambda: client,
+            superset_query_client=lambda _: client)
+        self.enterContext(patch.multiple(app, **substitutions))
+        self.enterContext(patch.dict(os.environ, TWINBI_SOURCE_SECRET="synthetic-key"))
+        ns = vars(app)
+        return ns, client, execute
+
+    def test_receipt_recovery_preserves_bi_objects(self):
+        ns, client, execute = self.integration()
+        result = ns["provision_odoo"]("ws_alpha", self.body)
+        self.assertEqual(result["source_id"], self.receipt["source_id"])
+        self.assertTrue(any("INSERT INTO data_sources" in call.args[0] for call in execute.call_args_list))
+        for method in ("create_database", "create_dataset", "grant_database", "grant_dataset", "delete_database", "delete_dataset"):
+            getattr(client, method).assert_not_called()
+
+    def test_repeated_api_registration_reuses_ids_without_writes(self):
+        ns, client, execute = self.integration(existing=True)
+        for _ in range(2):
+            self.assertEqual(ns["provision_odoo"]("ws_alpha", self.body)["source_id"], self.receipt["source_id"])
+        self.assertFalse(any("INSERT INTO" in call.args[0] for call in execute.call_args_list))
+        client.create_dataset.assert_not_called()
+
+    def test_recovery_insert_failure_never_deletes_reused_bi(self):
+        ns, client, _ = self.integration(fail_insert=True)
+        with self.assertRaises(RuntimeError):
+            ns["provision_odoo"]("ws_alpha", self.body)
+        client.delete_database.assert_not_called()
+        client.delete_dataset.assert_not_called()
+
+    def test_concurrent_registration_stops_before_upstream(self):
+        ns, client, _ = self.integration(locked=False)
+        with self.assertRaises(Exception) as error:
+            ns["provision_odoo"]("ws_alpha", self.body)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(client.mock_calls, [])
+
+    def test_unattested_table_collision_stops_before_creates(self):
+        ns, client, execute = self.integration()
+        ns["recovery_receipt"].return_value = None
+        client.datasets_for_table.return_value = [{"id": 1}]
+        with self.assertRaises(Exception) as error:
+            ns["provision_odoo"]("ws_alpha", self.body)
+        self.assertEqual(error.exception.status_code, 409)
+        client.create_database.assert_not_called()
+        client.create_dataset.assert_not_called()
+        self.assertFalse(any("INSERT INTO" in call.args[0] for call in execute.call_args_list))
+
+    def test_repeated_api_different_scope_never_reuses(self):
+        ns, client, execute = self.integration(existing=True)
+        self.body.company_id = 2
+        with self.assertRaises(SourceRejected):
+            ns["provision_odoo"]("ws_alpha", self.body)
+        client.test_database.assert_not_called()
+        client.create_dataset.assert_not_called()
+        client.delete_dataset.assert_not_called()
+
+    def test_route_maps_wrong_source_to_conflict(self):
+        self.integration(existing=True)
+        self.body.source_id = uuid4()
+        with patch.object(app, "workspace_identity"), self.assertRaises(app.HTTPException) as error:
+            asyncio.run(app.create_odoo_source(None, "ws_alpha", self.body))
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_recovery_receipt_is_operator_file_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "receipt.json"
+            receipt.write_text(json.dumps(self.receipt))
+            receipt.chmod(0o600)
+            with patch.dict(os.environ, {"TWINBI_ODOO_REGISTRATION_RECEIPT": str(receipt)}):
+                self.assertEqual(recovery_receipt("ws_alpha", "Cost"), self.receipt)
+                self.assertIsNone(recovery_receipt("other", "Cost"))
+                receipt.chmod(0o644)
+                with self.assertRaises(SourceRejected):
+                    recovery_receipt("ws_alpha", "Cost")
+            receipt.chmod(0o600)
+            link = Path(directory) / "symlink.json"
+            link.symlink_to(receipt)
+            with patch.dict(os.environ, {"TWINBI_ODOO_REGISTRATION_RECEIPT": str(link)}):
+                with self.assertRaises(SourceRejected):
+                    recovery_receipt("ws_alpha", "Cost")
+
+
+if __name__ == "__main__":
+    unittest.main()

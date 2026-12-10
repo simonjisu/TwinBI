@@ -1,0 +1,22 @@
+{
+  "fixture_version": "odoo19_community_cost_v1",
+  "odoo_image": "odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd",
+  "postgres_image": "postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685",
+  "package_version": "19.0.20260817",
+  "root_modules": "sale_management,purchase_stock,sale_stock,l10n_kr",
+  "module_sha256": "11eeadc19cdfa5cf3ab03ac18d96a37cf4865abc211f6920dedc470b3426f282",
+  "schema_sha256": "740b453cc9c3c3bbeeaf8bf39f1a1cca67eeefd3a613b6050453815e2730f819",
+  "module_count": 69,
+  "schema_columns": 521,
+  "semantic_sha256": "d325529b436feeac77baaf10c842b859070c1a33d20a08932546a5443722a0a8",
+  "semantic_rows": 5,
+  "policy": {
+    "company": "한빛상품", "currency": "KRW", "chart": "kr", "cost_method": "fifo",
+    "valuation": "real_time", "inventory_period": "manual", "unit": "ea",
+    "stock_account": "112101", "expense_account": "510001", "stock_journal": "STJ"
+  },
+  "completed_periods": ["2026-01", "2026-02"],
+  "oracle": "../cost_workflows_v1/expected.json#monthly",
+  "canonical_export": "semantic rows sorted by key; UTF-8 compact JSON with sorted object keys; decimal normalized strings; no runtime IDs or write/create timestamps",
+  "append_march": {"key": "A-MAR", "date": "2026-03-05", "quantity": "10", "revenue": "2000", "cost": "1000", "closed_through": "2026-03-31"}
+}

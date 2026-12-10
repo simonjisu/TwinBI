@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 0 ]; then
+    echo "Usage: ./scripts/validate-odoo19-cost-connection (local synthetic runtime only)" >&2
+    exit 64
+fi
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+env_file="$root/runtime/.env"
+test_password=$(sed -n 's/^ODOO_COST_READER_PASSWORD=//p' "$env_file")
+writer_password=$(sed -n 's/^ODOO_COST_DB_PASSWORD=//p' "$env_file")
+printf '%s\n' "$test_password" | grep -Eq '^[0-9a-f]{64}$' || exit 1
+printf '%s\n' "$writer_password" | grep -Eq '^[0-9a-f]{64}$' || exit 1
+compose() {
+    env -u TWINBI_PROJECT_NAME -u COMPOSE_PROJECT_NAME -u POSTGRES_PASSWORD \
+        -u ODOO_COST_ADMIN_PASSWORD -u ODOO_COST_READER_PASSWORD -u ODOO_COST_DB_PASSWORD -u WEB_PORT -u ODOO_COST_PORT \
+        docker compose --env-file "$env_file" -f "$root/runtime/compose.yaml" "$@"
+}
+source_id=""
+compose exec -T -e "TWINBI_COST_READER_PASSWORD=$test_password" -e "TWINBI_COST_WRITER_PASSWORD=$writer_password" superset python /app/pythonpath/validate_e2_bi.py
+cleanup() {
+    if [ -n "$source_id" ]; then
+        compose exec -T -e "TWINBI_COST_READER_PASSWORD=$test_password" -e "TWINBI_COST_WRITER_PASSWORD=$writer_password" \
+            -e "TWINBI_E2_EXISTING_SOURCE=$source_id" -e TWINBI_E2_CLEANUP_ONLY=1 \
+            api python validate_e2.py >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+output=$(compose exec -T -e "TWINBI_COST_READER_PASSWORD=$test_password" -e "TWINBI_COST_WRITER_PASSWORD=$writer_password" \
+    -e TWINBI_E2_HOLD_SOURCE=1 api python validate_e2.py)
+printf '%s\n' "$output"
+source_id=$(printf '%s\n' "$output" | sed -n 's/^E2_SOURCE_ID //p')
+printf '%s\n' "$source_id" | grep -Eq '^[0-9a-f-]{36}$' || exit 1
+compose run --rm --no-deps -e TWINBI_ODOO_COST_ACTION=append_march odoo-cost-seed
+compose exec -T -e "TWINBI_COST_READER_PASSWORD=$test_password" -e "TWINBI_COST_WRITER_PASSWORD=$writer_password" \
+    -e "TWINBI_E2_EXISTING_SOURCE=$source_id" -e TWINBI_E2_HOLD_SOURCE=1 api python validate_e2.py
+compose restart odoo-cost-db odoo-cost
+compose up -d --wait --wait-timeout 120 odoo-cost
+compose run --rm --no-deps odoo-cost-init
+compose run --rm --no-deps odoo-cost-seed
+compose exec -T -e "TWINBI_COST_READER_PASSWORD=$test_password" -e "TWINBI_COST_WRITER_PASSWORD=$writer_password" \
+    -e "TWINBI_E2_EXISTING_SOURCE=$source_id" api python validate_e2.py
+source_id=""
+echo 'E2 existing source normal ERP append, API/BI refresh, restart and bootstrap preservation passed'

@@ -1,0 +1,23 @@
+table_name: sales_facts
+schema: public
+main_dttm_col: sale_date
+filter_select_enabled: true
+columns:
+  - {column_name: sale_id, type: BIGINT, is_dttm: false, groupby: false, filterable: false}
+  - {column_name: sale_date, type: DATE, is_dttm: true, groupby: true, filterable: true}
+  - {column_name: company, type: TEXT, is_dttm: false, groupby: true, filterable: true}
+  - {column_name: currency, type: TEXT, is_dttm: false, groupby: true, filterable: true}
+  - {column_name: region, type: TEXT, is_dttm: false, groupby: true, filterable: true}
+  - {column_name: category, type: TEXT, is_dttm: false, groupby: true, filterable: true}
+  - {column_name: product, type: TEXT, is_dttm: false, groupby: true, filterable: true}
+  - {column_name: quantity, type: INTEGER, is_dttm: false, groupby: false, filterable: true}
+  - {column_name: revenue, type: 'NUMERIC(12, 2)', is_dttm: false, groupby: false, filterable: true}
+  - {column_name: cost, type: 'NUMERIC(12, 2)', is_dttm: false, groupby: false, filterable: true}
+metrics:
+  - {metric_name: count, verbose_name: Sales, metric_type: count, expression: 'COUNT(*)'}
+  - {metric_name: sum_revenue, verbose_name: Revenue, expression: 'SUM(revenue)', d3format: SMART_NUMBER}
+  - {metric_name: sum_cost, verbose_name: Cost, expression: 'SUM(cost)', d3format: SMART_NUMBER}
+  - {metric_name: gross_margin, verbose_name: Gross margin, expression: 'SUM(revenue) - SUM(cost)', d3format: SMART_NUMBER}
+uuid: 982d8f00-acde-4bd1-9463-50e1d09ecbcb
+database_uuid: 2d713078-7c64-4c20-bc35-544b73af424f
+version: 1.0.0
