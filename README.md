@@ -1,256 +1,75 @@
-# TwinBI 🐝: An Agentic Digital Twin for Efficient Augmented Interactions with Business Intelligence Dashboards
+# TwinBI
 
-## Overview
+Ask a question about the chart you are looking at, then change the chart selection and ask “And here?” TwinBI connects a Superset dashboard to a chat session and cites the chart rows it used. This branch includes a synthetic Mini ERP dataset, so you can try the demo before connecting a company database.
 
-**TwinBI 🐝** is a research prototype for studying agentic interaction with business intelligence dashboards. It combines dashboard manipulation, contextual memory, and augmented chat-based reasoning to help an agent solve analytical tasks more effectively than a dashboard-only baseline.
+## Install and open the demo
 
-The first goal of the project is to develop a Digital Twin system that fuses a Chat Interface with Business Intelligence dashboards, so that analytical interaction is not limited to direct widget manipulation alone.
+These instructions target a local Mac with Docker Desktop. You will need Git, Python 3, curl, Docker Compose v2, and `llama-server` from llama.cpp. Docker builds the web and API dependencies. Allow time and disk space for the initial image and model downloads.
 
-The second goal is framed as a research question:
+1. Start Docker Desktop. In a terminal, check that the engine is running and install llama.cpp if needed.
 
-Can an augmented BI interface reduce brittle dashboard interaction and improve task completion on realistic analytical queries?
+   ```bash
+   docker info
+   docker compose version
+   python3 --version
+   brew install llama.cpp
+   llama-server --version
+   ```
 
-TwinBI supports two main operating settings:
-- a dashboard-only agent that works directly on a Superset dashboard through screenshot- and DOM-grounded actions
-- an augmented TwinBI setting that uses a Streamlit application with an embedded dashboard and chat interface for synthesis and guidance
+2. Clone the demo branch and open its directory.
 
-## What This Project Does
+   ```bash
+   git clone --branch demo/workspace-share https://github.com/simonjisu/TwinBI.git
+   cd TwinBI
+   ```
 
-TwinBI provides an environment for:
-- creating business intelligence benchmark tasks
-- running browser-based agents over dashboards
-- combining dashboard context with chat-based reasoning
-- tracing actions, screenshots, and memory across runs
-- comparing different interface settings through controlled A/B experiments
+3. On a **fresh local installation**, choose one of the commands below. Use the first command to try TwinBI with the default model. Use the second if you have the GGUF used for the verified English conversation.
 
-In practice, the repository includes:
-- a synthetic sales dataset and semantic layer setup
-- Superset dashboards for BI interaction
-- a FastAPI backend for orchestration and chat
-- a Streamlit application that embeds dashboards and exposes the TwinBI interface
-- experimental runners for dashboard-only and augmented settings
-- benchmark queries, gold answers, and evaluation scripts
+   | Model | First-run command |
+   | --- | --- |
+   | Default · downloads a checksum-verified Qwen2.5 0.5B GGUF (about 491 MB) | `./scripts/runtime.sh --demo` |
+   | Tested with the two English questions below · Inkling-2-Mini-IQ4_NL | `TWINBI_AGENT_MODEL_PATH="/absolute/path/to/Inkling-2-Mini-IQ4_NL.gguf" ./scripts/runtime.sh --demo` |
 
-## Architecture
+   Replace the example model path with an actual local file. Use a free model port for your first run. If another model already occupies the default port (11434), prefix the chosen command with `TWINBI_AGENT_PORT=11435` and use the same port on later starts. A server already serving the expected model alias can be reused.
 
-![TwinBI Architecture](figs/arch.png)
+   The script creates private credentials in `runtime/.env`, starts a local model and one Compose project, initializes the sample databases, registers the dashboard and prints the browser URL. The full installation includes the Odoo fixtures used by the other workflows. The default web port is 5173 and the Odoo fixture port is 18069. Use this installation path with empty demo volumes. For an existing installation, use the restart instructions below.
 
-TwinBI follows a five-layer architecture:
-- `Presentation Layer`: combines a chat interface with embedded BI dashboards so users can switch between natural-language interaction and direct visual manipulation.
-- `Orchestration Layer`: manages the agent system, tool routing, and unified analytical context by combining dialogue history, dashboard logs, and tool outputs.
-- `Semantic Layer`: defines measures, dimensions, hierarchies, and valid join paths so both conversational and dashboard interactions share the same business semantics.
-- `BI Tool Layer`: uses Apache Superset as the executable dashboard environment and replays chart queries through tool APIs when context-grounded answers are needed.
-- `Data Layer`: stores analytical data in DuckDB and exposes it only through the semantic layer to preserve consistent metric definitions and aggregation behavior.
+4. Open [TwinBI in English](http://localhost:5173/chat/?lang=en&chat_mode=resolver), or use the URL printed by the script if you changed the port. The gateway creates a browser session automatically. Choose **Mini ERP v1** under **Dashboard to follow** and **Context Resolver** under **Chat mode**. The language switch at the top also supports Korean.
 
-## Main Components
+## Try the Seoul → Busan conversation
 
-### Data and schema
+Use the same browser tab for all four steps. The **Dashboard** is on the left, **Chat** is on the right, and **Metadata** beneath the chat shows the selection and evidence available to the assistant.
 
-- [`data/`](data): generated datasets, database files, and Cube configuration
-- [`src/create_db_data.py`](src/create_db_data.py): synthetic data generation
-- [`src/schema_processor.py`](src/schema_processor.py): schema graph generation
-- [`src/hierarchy_duckdb.py`](src/hierarchy_duckdb.py): hierarchy construction
+1. Open **Region ranking** in the dashboard. Click the **Seoul** slice of **Revenue by region**. Check that Metadata shows **Seoul** and that the category table has updated.
+2. Send **“Which category brings in the most revenue here, and what share of the total does it account for?”** Press Enter or click the arrow. In the sample data, Software leads with **850 of 1,370 KRW (62.04%)**. Click **[1]** in the answer to see the Software and Hardware rows behind that total.
+3. Click the Seoul slice again to clear it, then click **Busan**. Wait until Metadata shows **Busan** and the table shows three categories.
+4. In the same chat, send **“And here?”**. Software still leads, with **500 of 940 KRW (53.19%)**. Open **[1]** to check the denominator against Software (500), Hardware (260), and Services (180).
 
-### Services
+The model interprets the question. The server calculates the share from the selected region’s chart evidence and supplies the citation. The figures above are fixture values. The English conversation was verified using Inkling, and model selection can differ with the default Qwen model.
 
-- [`superset/`](superset): Superset source checkout
-- [`fastapi/`](fastapi): backend APIs and orchestration logic
-- [`streamlit-app/`](streamlit-app): Streamlit frontend with embedded dashboard support
+## Stop and resume
 
-### Experiments
-
-- [`experiments/`](experiments): benchmark queries, gold answers, runners, and experiment documentation
-- [`simulation/`](simulation): legacy and active simulation scripts, traces, and comparison outputs
-
-## Project Guide
-
-The project can be understood as the following pipeline:
-
-1. Generate or load a BI dataset
-2. Expose the data through Cube and Superset
-3. Build dashboards for analytical interaction
-4. Run either:
-   - a dashboard-only agent
-   - or the TwinBI augmented interface
-5. Record traces, screenshots, and answers
-6. Compare results against gold answers
-
-This makes the repository useful for:
-- agent evaluation
-- interaction design experiments
-- prompt and policy tuning
-- failure analysis on dashboard tasks
-
-For the experiment-specific guide, see:
-- [`experiments/README.md`](experiments/README.md)
-
-## System Architecture
-
-At a high level:
-
-- `sales.db` or other generated data acts as the analytical backend
-- Cube provides a semantic/query layer over the data
-- Superset provides dashboard authoring and dashboard execution
-- FastAPI provides orchestration, APIs, and chat-related backend logic
-- Streamlit provides the TwinBI user interface with embedded dashboards
-- Playwright-based runners automate benchmark execution for evaluation
-
-## How to Start
-
-### Prerequisites
-
-```text
-python3.12
-uv
-duckdb
-docker
-docker-compose
-```
-
-### Setup: create Docker network
+Run these commands from the same checkout. Stopping services keeps the sample database and your saved sessions.
 
 ```bash
-docker network create twinbi_net
+docker compose --env-file runtime/.env -f runtime/compose.yaml stop
+./scripts/agent.sh stop
 ```
 
-### Setup: sales DB and Cube.js
+To resume, start the same model (set the same model path and port again if you chose custom values), then start the existing containers and reopen the chat URL.
 
 ```bash
-uv venv
-source .venv/bin/activate
-uv sync
-echo -e "UID=$UID\nGID=$GID\nCUBEJS_TESSERACT_SQL_PLANNER=true" > .env
-uv run src/create_db_data.py --type sales --rows 5000 --db_path "data/sales/database/sales.db"
+./scripts/agent.sh start
+docker compose --env-file runtime/.env -f runtime/compose.yaml start
 ```
 
-### Setup: Superset
+## If the first question does not work
 
-Clone and set up Superset:
+| What you see | What to check |
+| --- | --- |
+| The app has not opened yet | Wait for the first-run URL. Check service state with `docker compose --env-file runtime/.env -f runtime/compose.yaml ps -a`. |
+| A localhost port is already in use on first install | Set `TWINBI_INITIAL_WEB_PORT=15173` or `TWINBI_INITIAL_ODOO_COST_PORT=28069` on the first-run command. These initial values apply when the script creates `runtime/.env`. |
+| The model is unavailable | Run `./scripts/agent.sh status` using the same model port. Check `runtime/.agent/server.log` if startup failed. |
+| Chat asks for clarification or more evidence | Check the selected dashboard, chat mode, and region in Metadata. Wait for the category table to refresh, then send the first question again. Send “And here?” after a successful first answer. |
 
-```bash
-git clone --depth=1 https://github.com/apache/superset.git superset
-cd superset
-git fetch --tags --depth=1
-git checkout 6.0.0
-```
-
-Modify `superset/docker/pythonpath_dev/superset_config.py` and add:
-
-```python
-FEATURE_FLAGS = {"ALERT_REPORTS": True, "DRILL_BY": True, "EMBEDDED_SUPERSET": True}
-
-TALISMAN_ENABLED = False
-GUEST_TOKEN_JWT_AUDIENCE = "superset"
-GUEST_TOKEN_HEADER_NAME = "X-GuestToken"
-GUEST_ROLE_NAME = "Gamma"
-GUEST_TOKEN_JWT_ALGO = "HS256"
-GUEST_TOKEN_JWT_SECRET = "ifJCllwMr-7vPky1kysSn1qRWjgYVKt-SAZt2edE9je5fob5MKKp0yWZJ0o41h2nAjpyjAC6vH30g_qL4iCBEA"
-GUEST_TOKEN_JWT_EXP_SECONDS = 3600
-OVERRIDE_HTTP_HEADERS = {
-    "X-Frame-Options": "ALLOWALL",
-}
-```
-
-Start Superset:
-
-```bash
-cp ../docker-compose.superset.yml ./docker-compose.superset.yml
-docker-compose -f ./docker-compose.superset.yml up -d
-```
-
-### Setup: sales services and schema artifacts
-
-```bash
-uv run src/create_db_data.py --type sales --rows 5000 --db_path "data/sales/database/sales.db"
-docker-compose -f ./docker-compose.sales.yml up -d --build
-
-uv run src/schema_processor.py --db_type sales --create_graphs
-uv run src/hierarchy_duckdb.py --db_type sales
-```
-
-In the Superset web UI at [http://localhost:8088](http://localhost:8088), create a database connection for the generated sales DB:
-
-```text
-Host: host.docker.internal
-Port: 35432
-Database name: sales
-Username: admin
-Password: admin
-Name: Sales-DuckDB
-```
-
-Then create a dashboard and enable embedding:
-
-```text
-In the dashboard, click '...' -> Embed Dashboard -> Enable Dashboard Embedding -> copy the UUID
-```
-
-Also update the `Gamma` role to include required permissions, including dataset and Sales-DuckDB related permissions.
-
-### Setup: FastAPI and Streamlit
-
-Configure API keys in `.env`:
-
-```bash
-OPENAI_API_KEY=your_openai_api_key
-```
-
-Run FastAPI:
-
-```bash
-docker-compose -f ./docker-compose.fastapi.yml up -d --build
-```
-
-Run Streamlit:
-
-```bash
-docker-compose -f ./docker-compose.streamlit.yml up -d --build
-```
-
-Or run the full stack:
-
-```bash
-docker compose -f docker-compose.sales.yml -f docker-compose.streamlit.yml -f docker-compose.fastapi.yml up -d --build
-```
-
-## Running Experiments
-
-Experiment assets and instructions live under:
-- [`experiments/`](experiments)
-
-Start there for:
-- benchmark queries
-- answer files
-- batch runners
-- experiment README and project guide
-
-## Development Notes
-
-### Apply `superset-frontend` changes
-
-```bash
-cd superset/superset-frontend
-npm ci
-npm run build
-
-cd ..
-docker compose -f docker-compose.superset.yml up -d --build
-```
-
-### Apply `superset_embed_component` changes
-
-```bash
-cd streamlit-app/superset_embed_component/frontend
-npm install
-npm run build
-```
-
-### Reset Superset logs
-
-```bash
-docker exec -it superset_db psql -U superset -d superset
-```
-
-```sql
-TRUNCATE TABLE logs RESTART IDENTITY;
-```
+The gateway is designed for localhost development. Keep the generated `runtime/.env`, model files, and database volumes on your machine. For the earlier research prototype and experiments, see the [main branch](https://github.com/simonjisu/TwinBI/tree/main).

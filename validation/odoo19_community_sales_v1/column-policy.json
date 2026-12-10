@@ -1,0 +1,64 @@
+{
+  "allowed_source_columns": {
+    "account_move": [
+      "id",
+      "company_id",
+      "currency_id",
+      "state",
+      "move_type",
+      "date",
+      "invoice_date"
+    ],
+    "account_move_line": [
+      "id",
+      "move_id",
+      "company_id",
+      "currency_id",
+      "display_type",
+      "balance"
+    ],
+    "res_company": ["id", "name", "currency_id"],
+    "res_currency": ["id", "name"]
+  },
+  "allowed_output_columns": [
+    "invoice_month",
+    "company",
+    "currency",
+    "net_revenue",
+    "invoice_revenue",
+    "refund_revenue",
+    "document_count",
+    "product_line_count"
+  ],
+  "allowed_output_schema": [
+    ["invoice_month", "date"],
+    ["company", "text"],
+    ["currency", "text"],
+    ["net_revenue", "numeric"],
+    ["invoice_revenue", "numeric"],
+    ["refund_revenue", "numeric"],
+    ["document_count", "bigint"],
+    ["product_line_count", "bigint"]
+  ],
+  "allowed_metadata_columns": {
+    "ir_module_module": ["name", "latest_version", "state"]
+  },
+  "forbidden_tables": [
+    "res_partner",
+    "res_users",
+    "res_partner_bank",
+    "account_payment",
+    "ir_attachment",
+    "mail_message"
+  ],
+  "forbidden_columns": [
+    "partner_id",
+    "commercial_partner_id",
+    "email",
+    "phone",
+    "vat",
+    "payment_reference",
+    "narration",
+    "ref"
+  ]
+}

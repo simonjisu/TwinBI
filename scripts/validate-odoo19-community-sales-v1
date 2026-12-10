@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly FIXTURE_VERSION="odoo19_community_sales_v1"
+readonly DATABASE_NAME="twinbi_odoo19_community_sales_v1"
+readonly ODOO_IMAGE="odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd"
+readonly POSTGRES_IMAGE="postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
+readonly EXPECTED_ODOO_VERSION="Odoo Server 19.0-20260817"
+readonly EXPECTED_PACKAGE_VERSION="19.0.20260817"
+readonly EXPECTED_SCHEMA_HASH="sha256:1728030bb0314a2895558dddc747850f71cfe7a32e36ab5926d880a4bee473a2"
+readonly EXPECTED_MODULE_HASH="sha256:578e498e32c6471677c6e922f4a6e7755e21ff5d4cfd766f9873c9a0a96665c7"
+readonly EXPECTED_CONTENT_HASH="sha256:c7bc386b9c91eb5be9a3ffddcf45a7a6e926aca1edfd40c0c00d21bc6b70a0f3"
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FIXTURE_DIR="${ROOT_DIR}/validation/${FIXTURE_VERSION}"
+SCRATCH_DIR="$(mktemp -d)"
+RUN_ID="${RANDOM}-$$"
+NETWORK_NAME="twinbi-m41-${RUN_ID}"
+DATABASE_CONTAINER="twinbi-m41-db-${RUN_ID}"
+FIXTURE_PASSWORD="$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')"
+
+cleanup() {
+    docker rm --force "${DATABASE_CONTAINER}" >/dev/null 2>&1 || true
+    docker network rm "${NETWORK_NAME}" >/dev/null 2>&1 || true
+    rm -rf -- "${SCRATCH_DIR}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+require_equal() {
+    local label="$1"
+    local expected="$2"
+    local actual="$3"
+    if [[ "${actual}" != "${expected}" ]]; then
+        echo "${label} mismatch: expected ${expected}, observed ${actual}" >&2
+        exit 1
+    fi
+}
+
+psql_query() {
+    docker exec --interactive "${DATABASE_CONTAINER}" \
+        psql --no-psqlrc --quiet --no-align --tuples-only \
+        --set ON_ERROR_STOP=1 --username odoo --dbname "${DATABASE_NAME}" "$@"
+}
+
+docker network create --internal "${NETWORK_NAME}" >/dev/null
+docker run --detach \
+    --name "${DATABASE_CONTAINER}" \
+    --network "${NETWORK_NAME}" \
+    --network-alias db \
+    --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=512m \
+    --env POSTGRES_USER=odoo \
+    --env "POSTGRES_PASSWORD=${FIXTURE_PASSWORD}" \
+    --env POSTGRES_DB=postgres \
+    "${POSTGRES_IMAGE}" >/dev/null
+
+ready=false
+for _ in {1..30}; do
+    if docker exec "${DATABASE_CONTAINER}" pg_isready --username odoo --dbname postgres >/dev/null 2>&1; then
+        ready=true
+        break
+    fi
+    sleep 1
+done
+if [[ "${ready}" != true ]]; then
+    docker logs "${DATABASE_CONTAINER}" >&2
+    exit 1
+fi
+
+odoo_version="$(docker run --rm --entrypoint odoo "${ODOO_IMAGE}" --version)"
+package_version="$(docker run --rm --entrypoint dpkg-query "${ODOO_IMAGE}" --show --showformat='${Version}' odoo)"
+custom_addons="$(docker run --rm --entrypoint find "${ODOO_IMAGE}" /mnt/extra-addons -mindepth 1 -maxdepth 1 -print -quit)"
+require_equal "Odoo version" "${EXPECTED_ODOO_VERSION}" "${odoo_version}"
+require_equal "Odoo package" "${EXPECTED_PACKAGE_VERSION}" "${package_version}"
+if [[ -n "${custom_addons}" ]]; then
+    echo "Unexpected custom addon: ${custom_addons}" >&2
+    exit 1
+fi
+
+if ! docker run --rm \
+    --network "${NETWORK_NAME}" \
+    --env HOST=db \
+    --env USER=odoo \
+    --env "PASSWORD=${FIXTURE_PASSWORD}" \
+    --tmpfs /var/lib/odoo:rw,noexec,nosuid,nodev,size=256m,uid=100,gid=101,mode=0700 \
+    "${ODOO_IMAGE}" \
+    --database="${DATABASE_NAME}" \
+    --init=sale_management,l10n_kr \
+    --without-demo=True \
+    --stop-after-init \
+    --no-http >"${SCRATCH_DIR}/odoo.log" 2>&1; then
+    tail -100 "${SCRATCH_DIR}/odoo.log" >&2
+    exit 1
+fi
+
+psql_query < "${FIXTURE_DIR}/fixture.sql"
+
+psql_query > "${SCRATCH_DIR}/modules.txt" <<'SQL'
+SELECT name || '|' || latest_version
+FROM ir_module_module
+WHERE state = 'installed'
+ORDER BY name;
+SQL
+cmp "${FIXTURE_DIR}/installed-modules.txt" "${SCRATCH_DIR}/modules.txt"
+
+psql_query > "${SCRATCH_DIR}/schema.txt" < "${FIXTURE_DIR}/required-schema.sql"
+
+psql_query > "${SCRATCH_DIR}/content.ndjson" <<'SQL'
+SELECT row_to_json(canonical)::text
+FROM (
+    SELECT
+        company.name AS company,
+        currency.name AS currency,
+        move.name AS document,
+        move.move_type,
+        move.state,
+        to_char(move.invoice_date, 'YYYY-MM-DD') AS invoice_date,
+        line.display_type,
+        to_char(line.balance, 'FM999999999999990.00') AS balance
+    FROM account_move AS move
+    JOIN account_move_line AS line ON line.move_id = move.id
+    JOIN res_company AS company ON company.id = move.company_id
+    JOIN res_currency AS currency ON currency.id = move.currency_id
+    WHERE move.name LIKE 'TWINBI-%'
+    ORDER BY move.name, line.display_type, line.id
+) AS canonical;
+SQL
+
+schema_hash="sha256:$(sha256_file "${SCRATCH_DIR}/schema.txt")"
+module_hash="sha256:$(sha256_file "${SCRATCH_DIR}/modules.txt")"
+content_hash="sha256:$(sha256_file "${SCRATCH_DIR}/content.ndjson")"
+observed_json="$(psql_query < "${FIXTURE_DIR}/reference.sql")"
+expected_json="$(tr -d '\n' < "${FIXTURE_DIR}/expected.json")"
+oracle_match="$(psql_query \
+    --set "expected_json=${expected_json}" \
+    --set "observed_json=${observed_json}" <<'SQL'
+SELECT CASE
+    WHEN :'expected_json'::jsonb = :'observed_json'::jsonb THEN 'true'
+    ELSE 'false'
+END;
+SQL
+)"
+
+approved_documents="$(psql_query --command "SELECT count(*) FROM account_move WHERE name LIKE 'TWINBI-KR-%';")"
+excluded_documents="$(psql_query --command "SELECT count(*) FROM account_move WHERE name LIKE 'TWINBI-US-%';")"
+balanced_documents="$(psql_query <<'SQL'
+SELECT count(*)
+FROM (
+    SELECT move.id
+    FROM account_move AS move
+    JOIN account_move_line AS line ON line.move_id = move.id
+    WHERE move.name LIKE 'TWINBI-%'
+    GROUP BY move.id
+    HAVING sum(line.balance) = 0
+) AS balanced;
+SQL
+)"
+
+python3 -c 'import json,sys; json.load(open(sys.argv[1])); json.load(open(sys.argv[2]))' \
+    "${FIXTURE_DIR}/manifest.json" "${FIXTURE_DIR}/column-policy.json"
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); required=dict(line.rstrip().split("|", 1) for line in open(sys.argv[2])); assert m["odoo"]["image"] == sys.argv[3]; assert m["odoo"]["package_version"] == sys.argv[4]; assert "Odoo Server " + m["odoo"]["server_version"] == sys.argv[5]; assert m["odoo"]["install_roots"] == ["sale_management", "l10n_kr"]; assert m["odoo"]["installed_modules"] == "installed-modules.txt"; assert m["odoo"]["required_modules"] == required; assert m["odoo"]["custom_addons"] == []' \
+    "${FIXTURE_DIR}/manifest.json" "${FIXTURE_DIR}/modules.txt" "${ODOO_IMAGE}" "${package_version}" "${odoo_version}"
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); expected=dict(zip(("schema_sha256", "module_sha256", "content_sha256"), sys.argv[2:])); assert all(m["mapping"].get(key) == value for key, value in expected.items()), (m["mapping"], expected)' \
+    "${FIXTURE_DIR}/manifest.json" "${schema_hash}" "${module_hash}" "${content_hash}"
+if grep -Eiq '(^|[^[:alnum:]_])(res_partner|res_users|res_partner_bank|account_payment|ir_attachment|mail_message|partner_id|commercial_partner_id|email|phone|vat|payment_reference|narration|ref)([^[:alnum:]_]|$)' \
+    "${FIXTURE_DIR}/reference.sql"; then
+    echo "Reference query uses a forbidden table or column" >&2
+    exit 1
+fi
+
+echo "Fixture version: ${FIXTURE_VERSION}"
+echo "Image: ${ODOO_IMAGE}"
+echo "Package: ${package_version}"
+echo "Custom addons: none"
+echo "Schema hash: ${schema_hash}"
+echo "Module hash: ${module_hash}"
+echo "Content hash: ${content_hash}"
+echo "Fixture documents: approved=${approved_documents}, excluded=${excluded_documents}, balanced=${balanced_documents}"
+echo "Expected aggregate: ${expected_json}"
+echo "Observed aggregate: ${observed_json}"
+
+failed=false
+[[ "${schema_hash}" == "${EXPECTED_SCHEMA_HASH}" ]] || failed=true
+[[ "${module_hash}" == "${EXPECTED_MODULE_HASH}" ]] || failed=true
+[[ "${content_hash}" == "${EXPECTED_CONTENT_HASH}" ]] || failed=true
+[[ "${approved_documents}" == 5 ]] || failed=true
+[[ "${excluded_documents}" == 1 ]] || failed=true
+[[ "${balanced_documents}" == 6 ]] || failed=true
+[[ "${oracle_match}" == true ]] || failed=true
+
+if [[ "${failed}" == true ]]; then
+    echo "Result: FAIL"
+    exit 1
+fi
+
+echo "Result: PASS"

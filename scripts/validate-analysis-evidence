@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 0 ]; then
+    echo 'Usage: ./scripts/validate-analysis-evidence (local synthetic runtime only)' >&2
+    exit 64
+fi
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+compose() {
+    env -u TWINBI_PROJECT_NAME -u COMPOSE_PROJECT_NAME -u POSTGRES_PASSWORD -u WEB_PORT -u ODOO_COST_PORT \
+        docker compose --env-file "$root/runtime/.env" -f "$root/runtime/compose.yaml" "$@"
+}
+compose exec -T superset python - <<'PY'
+import json
+from types import SimpleNamespace
+from superset_config import encrypted_connection_override
+for raw, expected in [("{}", False), ('{"connect_args":{"host":"canary.invalid"}}', True),
+                      ('{"password":"canary-not-a-secret"}', True), ("[]", True),
+                      ("null", True), ('""', True)]:
+    database = SimpleNamespace(get_encrypted_extra=lambda: json.loads(raw))
+    assert encrypted_connection_override(database) is expected
+try:
+    encrypted_connection_override(SimpleNamespace(get_encrypted_extra=lambda: json.loads("invalid")))
+except ValueError:
+    pass
+else:
+    raise AssertionError("invalid encrypted connection metadata accepted")
+print("D1 empty encrypted metadata is neutral; override canaries rejected")
+PY
+compose exec -T api python validate_d1.py

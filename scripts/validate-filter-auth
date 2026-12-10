@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Filter/auth source-function memory checks; no model/payload tests or live IO."""
+import ast
+from copy import deepcopy
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import socket
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(path, names, environment):
+    tree = ast.parse((ROOT / path).read_text())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert {node.name for node in nodes} == set(names)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), path, "exec"), environment)
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+class Rejected(Exception):
+    pass
+
+
+spec = importlib.util.spec_from_file_location("client", ROOT / "runtime/api/superset_client.py")
+client_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(client_module)
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.events, self.state = [], {"rls": False, "endpoint": "original", "deny": False}
+        self.scope = {"SourceRejected": Rejected}
+        self.inspect = Mock(side_effect=lambda config: self.inspected(config))
+        owner = self
+        params = {"metrics": ["sum_revenue", "sum_cost", "gross_margin"], "groupby": ["category"]}
+        selector = {"groupby": ["region"], "metric": "sum_revenue"}
+        table = {"id": 42, "uuid": "982d8f00-acde-4bd1-9463-50e1d09ecbcb", "schema": "public", "table_name": "sales_facts",
+            "database": {"id": 4}, "columns": [{"column_name": key} for key in
+                ("sale_id", "sale_date", "company", "currency", "region", "category", "product", "quantity", "revenue", "cost")],
+            "metrics": [{"metric_name": key, "expression": expr} for key, expr in {
+                "count": "COUNT(*)", "sum_revenue": "SUM(revenue)", "sum_cost": "SUM(cost)", "gross_margin": "SUM(revenue) - SUM(cost)"}.items()]}
+        metadata = {"native_filter_configuration": [{"id": "NATIVE_FILTER-region", "targets": [{"column": {"name": "region"}, "datasetId": 42}], "chartsInScope": [1, 2]}],
+            "cross_filters_enabled": True, "chart_configuration": {"1": {"crossFilters": {"chartsInScope": [2], "scope": "global"}}}}
+        replies = {"/api/v1/chart/2": {"uuid": "d9503927-6439-4bfb-89c9-9c9a52cc0c66", "viz_type": "table", "datasource_type": "table", "datasource_id": 42, "params": json.dumps(params)},
+            "/api/v1/chart/1": {"uuid": "a9b4aee2-192d-4186-b909-0f0e80442f2f", "viz_type": "pie", "datasource_id": 42, "params": json.dumps(selector)},
+            "/api/v1/dataset/42": table,
+            "/api/v1/dashboard/3": {"uuid": "a7489439-15c0-47bd-9608-12cb31b13679", "json_metadata": json.dumps(metadata), "position_json": {}},
+            "/api/v1/dashboard/3/charts": [{"id": 1}, {"id": 2}]}
+        class Client(client_module.SupersetClient):
+            def _request(self, method, path, body, expected, operation, csrf=True):
+                owner.events.append((self.username, method, path))
+                if path.endswith("/security/login"):
+                    return {"access_token": "synthetic-token"}
+                if path.endswith("/csrf_token/"):
+                    return {"result": "synthetic-csrf"}
+                if owner.state["deny"] or self.username == "user_beta":
+                    raise client_module.SupersetError(operation, 403, "denied")
+                if path == "/api/v1/chart/data":
+                    return {"result": [{"data": [{"row_count": 12}]}]}
+                if path.startswith("/internal/evidence-binding/"):
+                    return {"result": {"database_uuid": "2d713078-7c64-4c20-bc35-544b73af424f", "dataset_uuid": table["uuid"],
+                        "custom_connection": False, "host": "fixture-db", "port": 5432, "database": "mini_erp_v1", "username": "twinbi", "access_fingerprint": owner.state["endpoint"]}}
+                return {"result": deepcopy(replies[path])}
+        self.new_client = lambda user: Client("http://isolated.invalid", user, "SYNTHETIC").authenticate()
+        self.scope.update(superset_query_client=self.new_client, direct_count=Mock(return_value=("source_safe", 12)))
+        load("runtime/api/scoped_query.py", {"probe_loaded", "superset_count"}, self.scope)
+        self.ae = dict(SourceRejected=Rejected, SimpleNamespace=NS, os=os, json=json,
+            superset_query_client=self.new_client, probe_loaded=self.scope["probe_loaded"], inspect_postgresql=self.inspect,
+            MINI_DATASET=table["uuid"], MINI_DATABASE="2d713078-7c64-4c20-bc35-544b73af424f",
+            digest=lambda value: hashlib.sha256(encoded(value).encode()).hexdigest(),
+            bounded_connect=lambda value: value)
+        load("runtime/api/analysis_evidence.py", {"live_binding", "_live_binding", "admit"}, self.ae)
+        self.dashboard = NS(kind="mini_erp", user_id="user_alpha", workspace_id="ws_alpha", category_chart_id=2, region_chart_id=1, dashboard_id=3)
+
+    def inspected(self, config):
+        self.assertTrue(config.require_rls_disabled)
+        if self.state["rls"]:
+            raise Rejected("fixture_row_security_changed")
+        return {"hostaddr": "172.30.0.8", "schema_fingerprint": "synthetic-schema"}
+
+    def factory(self, user="user_alpha"):
+        tree = ast.parse((ROOT / "runtime/api/app.py").read_text())
+        route = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "relay_chart_data")
+        statements = [node for node in route.body if isinstance(node, ast.FunctionDef) and node.name == "request_query_client"
+                      or isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "query_client" for t in node.targets)]
+        wrapper = ast.FunctionDef(name="make", args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="user_id")], kwonlyargs=[], kw_defaults=[], defaults=[]),
+            body=statements + [ast.Return(value=ast.Name(id="request_query_client", ctx=ast.Load()))], decorator_list=[])
+        env = {"superset_query_client": self.new_client}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), "request-factory", "exec"), env)
+        return env["make"](user)
+
+    def test_one_request_auth_once_and_two_fresh_semantic_checks(self):
+        factory = self.factory()
+        with patch.dict(os.environ, {"DB_PASSWORD": "SYNTHETIC"}):
+            for _ in range(2):
+                self.ae["live_binding"](None, self.dashboard, query_client_factory=factory)
+        self.assertEqual(sum(path.endswith("/security/login") for _, _, path in self.events), 1)
+        self.assertEqual(sum(path.endswith("/csrf_token/") for _, _, path in self.events), 1)
+        self.assertEqual(len(self.events), 16)  # + one original chart relay =17, legacy source path=23.
+        self.assertEqual(self.inspect.call_count, 2)
+        self.assertEqual(self.scope["direct_count"].call_count, 2)
+        other = self.factory()
+        self.assertIsNot(factory(), other())  # Same principal/session still gets a new request client.
+        with self.assertRaises(client_module.SupersetError):
+            self.ae["live_binding"](None, self.dashboard, query_client_factory=self.factory("user_beta"))
+
+    def test_permissions_rls_and_binding_changed_before_admit_fail_closed(self):
+        for change in ("rls", "deny", "endpoint"):
+            self.setUp()
+            factory = self.factory()
+            with patch.dict(os.environ, {"DB_PASSWORD": "SYNTHETIC"}):
+                original = self.ae["live_binding"](None, self.dashboard, query_client_factory=factory)
+                self.state[change] = "changed" if change == "endpoint" else True
+                self.ae.update(typed_result=lambda *a: ({"rows": []}, {}), insert=Mock(side_effect=AssertionError("admit must stop")))
+                with self.assertRaises((Rejected, client_module.SupersetError)):
+                    self.ae["admit"](None, self.dashboard, {"source": original}, b"{}", query_client_factory=factory)
+                self.ae["insert"].assert_not_called()
+
+    def test_real_client_csrf_headers_and_failure_remain_strict(self):
+        client = client_module.SupersetClient("http://isolated.invalid", "user_alpha", "SYNTHETIC")
+        client.csrf = "synthetic-csrf"
+        response = Mock(status=200)
+        response.read.return_value = b"{}"
+        client.opener = Mock()
+        client.opener.open.return_value.__enter__ = Mock(return_value=response)
+        client.opener.open.return_value.__exit__ = Mock(return_value=False)
+        client._request("POST", "/api/v1/chart/data", {}, {200}, "test")
+        request = client.opener.open.call_args.args[0]
+        self.assertEqual(request.get_header("X-csrftoken"), "synthetic-csrf")
+        self.assertEqual(request.get_header("Referer"), "http://isolated.invalid/")
+        client.opener.open.side_effect = HTTPError("http://isolated.invalid", 403, "denied", {}, io.BytesIO(b'{"message":"csrf failed"}'))
+        with self.assertRaises(client_module.SupersetError) as error:
+            client._request("POST", "/api/v1/chart/data", {}, {200}, "test")
+        self.assertEqual(error.exception.status, 403)
+
+
+
+if __name__ == "__main__":
+    with patch.object(socket, "socket", side_effect=AssertionError("network forbidden")), patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")):
+        unittest.main(verbosity=2)

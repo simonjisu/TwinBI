@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+from http.cookiejar import CookieJar
+import json
+import sys
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+
+BASE = sys.argv[1].rstrip("/")
+MANIFEST = json.load(sys.stdin)
+DASHBOARD = MANIFEST["superset"]["dashboard"]
+DASHBOARD_ID = DASHBOARD["id"]
+
+
+class Client:
+    def __init__(self):
+        self.opener = build_opener(HTTPCookieProcessor(CookieJar()))
+        self.csrf = None
+
+    def request(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Content-Type": "application/json"} if data else {}
+        if self.csrf and method not in {"GET", "HEAD", "OPTIONS"}:
+            headers["X-TwinBI-CSRF"] = self.csrf
+        request = Request(BASE + path, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                return response.status, decode(response.read())
+        except HTTPError as error:
+            return error.code, decode(error.read())
+
+
+def decode(raw):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return raw.decode(errors="replace")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def expect(client, method, path, body, status):
+    observed, payload = client.request(method, path, body)
+    require(
+        observed == status,
+        f"{method} {path}: expected {status}, got {observed}: {payload}",
+    )
+    return payload
+
+
+client = Client()
+expect(client, "GET", "/api/session", None, 200)
+session = expect(
+    client,
+    "GET",
+    "/api/session",
+    None,
+    200,
+)
+client.csrf = session["csrf_token"]
+require(
+    session["dashboard"] == {"superset_dashboard_id": DASHBOARD_ID},
+    "local session still exposes an embedded dashboard identifier",
+)
+state_path = (
+    f"/api/workspaces/ws_alpha/sessions/{session['session_id']}"
+    f"/dashboards/{DASHBOARD_ID}/state"
+)
+state = expect(client, "GET", state_path, None, 200)
+require("embedded_uuid" not in state, "canonical state still exposes embedded UUID")
+expect(client, "PUT", state_path, {}, 405)
+expect(client, "POST", state_path.removesuffix("/state") + "/guest-token", {}, 404)
+require("embedded_uuid" not in DASHBOARD, "manifest still exposes embedded UUID")
+require(
+    "allowed_domains" not in MANIFEST["superset"],
+    "manifest still exposes embed domains",
+)
+
+print("M1.6 retired state and guest-token paths validation passed")

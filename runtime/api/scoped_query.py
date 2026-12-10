@@ -121,8 +121,9 @@ def superset_query_client(user_id):
     ).authenticate()
 
 
-def superset_count(dataset, user_id):
-    result = superset_query_client(user_id).chart_data(
+def superset_count(dataset, user_id, *, query_client=None):
+    client = query_client if query_client is not None else superset_query_client(user_id)
+    result = client.chart_data(
         {
             "datasource": {
                 "id": dataset["superset_dataset_id"],
@@ -153,11 +154,12 @@ def superset_count(dataset, user_id):
         raise SourceRejected("superset_result_invalid") from None
 
 
-def probe_loaded(dataset, workspace_id, user_id):
+def probe_loaded(dataset, workspace_id, user_id, *, query_client=None):
     principal, direct_rows = direct_count(dataset)
     if principal != dataset["principal"]:
         raise SourceRejected("query_principal_mismatch")
-    superset_rows = superset_count(dataset, user_id)
+    superset_rows = (superset_count(dataset, user_id) if query_client is None
+                     else superset_count(dataset, user_id, query_client=query_client))
     if superset_rows != direct_rows:
         raise SourceRejected("principal_scope_mismatch")
     return {

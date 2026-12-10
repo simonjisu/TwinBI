@@ -1,0 +1,84 @@
+{
+  "version": "state_grounded_demo_v1",
+  "validation_kind": "static_corpus_only_not_product_e2e",
+  "product_baseline": "da12b9a",
+  "live_binding_status": "pending_actual_browser_query_capture",
+  "sources": {
+    "cost_profit": {"fixture": "odoo19_community_cost_v1", "oracle_fixture": "cost_workflows_v1", "mapping": "invoiced_product_cost_v1", "table": "public.twinbi_invoiced_product_cost_v1", "chart": "상품별 수익성 · 선택 월", "tab": "TAB-cost-profit", "grain": ["product"], "month_filter": "selected_closed_month", "unit": "KRW/ea"},
+    "cost_months": {"fixture": "odoo19_community_cost_v1", "oracle_fixture": "cost_workflows_v1", "mapping": "invoiced_product_cost_v1", "table": "public.twinbi_invoiced_product_cost_v1", "chart": "상품·월별 수량 / 원가 / 단위원가 · 전체 완결월", "tab": "TAB-cost-comparison", "grain": ["invoice_month", "product"], "month_filter": "excluded_all_completed_months", "unit": "KRW/ea"},
+    "mini_category": {"fixture": "mini_erp_v1", "table": "public.sales_facts", "chart": "Category revenue and margin", "tab": "TAB-category", "grain": ["category"], "selection_from": "Revenue by region", "unit": "KRW", "date_scope": "all_fixture_dates"},
+    "cost_period_comparison": {"kind": "target_derived_workflow", "function": "cost.compare_unit_cost_period", "inputs": ["accepted_current_month_summary", "accepted_previous_month_summary"], "policy": "previous_closed_month", "unit": "KRW/ea", "available_at_baseline": false}
+  },
+  "metric_expressions": {
+    "gross_profit": "SUM(gross_profit)",
+    "margin_pct": "SUM(gross_profit)/NULLIF(SUM(revenue),0)*100",
+    "unit_cost": "SUM(cogs)/NULLIF(SUM(quantity),0)",
+    "category_revenue": "SUM(revenue)",
+    "margin_difference_pp": "current_margin_pct - previous_margin_pct",
+    "unit_cost_difference": "current_unit_cost - previous_unit_cost",
+    "unit_cost_change_pct": "(current_unit_cost - previous_unit_cost)/previous_unit_cost*100"
+  },
+  "states": {
+    "cost_A_feb": {"workspace": "owned", "session": "main_story", "dashboard": "cost", "company": "한빛상품", "product": ["A"], "month": "2026-02", "currency": "KRW", "unit": "ea", "cost_basis": "invoice_line_cogs", "closed": true},
+    "cost_B_feb": {"workspace": "owned", "session": "main_story", "dashboard": "cost", "company": "한빛상품", "product": ["B"], "month": "2026-02", "currency": "KRW", "unit": "ea", "cost_basis": "invoice_line_cogs", "closed": true},
+    "cost_A_jan": {"workspace": "owned", "session": "main_story", "dashboard": "cost", "company": "한빛상품", "product": ["A"], "month": "2026-01", "currency": "KRW", "unit": "ea", "cost_basis": "invoice_line_cogs", "closed": true},
+    "mini_Seoul": {"workspace": "owned", "session": "mini_story", "dashboard": "mini_erp", "region": ["Seoul"], "selection_kind": "registered_pie_cross_filter", "tab": "TAB-category", "currency": "KRW", "date_scope": "all_fixture_dates"},
+    "mini_Busan": {"workspace": "owned", "session": "mini_story", "dashboard": "mini_erp", "region": ["Busan"], "selection_kind": "registered_pie_cross_filter", "tab": "TAB-category", "currency": "KRW", "date_scope": "all_fixture_dates"}
+  },
+  "execution_order": ["S1.1", "S1.2", "S1.3", "S1.4", "S3.1", "S3.2", "S3.3", "S3.4", "S2.1", "S2.2", "S2.3", "S2.4"],
+  "turns": [
+    {"id": "S1.1", "question": "이 상품의 이익은?", "state": "cost_A_feb", "actions": ["Chat에서 cost dashboard 선택 후 BI를 별도 창으로 연다", "상품 수익성 tab을 명시 선택한다", "상품 A와 2026-02 완결월을 선택한다", "상품별 수익성 실제 chart-data 성공과 Chat의 동일 범위를 확인한 뒤 질문한다"], "metric": "gross_profit", "operation": "scalar", "source": "cost_profit", "evidence_states": ["cost_A_feb"], "expected": {"value": "6400", "unit": "KRW"}, "target_evidence": "chart_reuse", "current_support": "cost_question_routes_published_workflow_not_chart_reuse"},
+    {"id": "S1.2", "question": "마진율은?", "state": "cost_A_feb", "actions": ["BI 범위를 유지하고 직전 완료 turn의 후속 질문으로 보낸다"], "metric": "margin_pct", "operation": "scalar", "source": "cost_profit", "evidence_states": ["cost_A_feb"], "expected": {"value": "40", "unit": "percent"}, "target_evidence": "chart_reuse", "current_support": "deterministic_saved_cost_followup_only"},
+    {"id": "S1.3", "question": "이 상품도 같은 지표로 보여줘", "state": "cost_B_feb", "actions": ["BI 상품만 B로 바꾼다", "월은 2026-02를 유지한다", "B chart-data 성공과 Chat의 동일 범위를 확인한다", "직전 마진율 metric을 이어서 질문한다"], "metric": "margin_pct", "operation": "scalar", "source": "cost_profit", "evidence_states": ["cost_B_feb"], "expected": {"value": "30", "unit": "percent"}, "target_evidence": "state_changed_chart_reuse", "current_support": "state_changed_elliptical_question_not_verified"},
+    {"id": "S1.4", "question": "아까 A와 비교하면?", "state": "cost_B_feb", "actions": ["현재 BI는 B·2월로 유지한다", "같은 session의 S1.2 A 마진과 S1.3 B 마진을 비교한다"], "metric": "margin_difference_pp", "operation": "current_minus_previous", "source": "cost_profit", "evidence_states": ["cost_B_feb", "cost_A_feb"], "expected": {"current": "30", "previous": "40", "value": "-10", "unit": "percentage_point"}, "target_evidence": "owned_history_comparison", "current_support": "cross_product_margin_comparison_not_implemented"},
+    {"id": "S2.1", "question": "이 지역의 분류별 매출은?", "state": "mini_Seoul", "actions": ["별도 mini_story session에서 Mini ERP dashboard와 BI 창을 연다", "native region filter를 전체로 해제한다", "Region tab의 Revenue by region pie에서 Seoul을 선택한다", "Category tab으로 전환한다", "연결 table의 region IN Seoul 요청·성공 응답과 Chat selection을 확인한다"], "metric": "category_revenue", "operation": "group_by_category", "source": "mini_category", "evidence_states": ["mini_Seoul"], "expected": {"rows": [{"category": "Software", "value": "850"}, {"category": "Hardware", "value": "520"}], "unit": "KRW"}, "target_evidence": "linked_chart_reuse", "current_support": "cross_filter_state_only_category_answer_not_implemented"},
+    {"id": "S2.2", "question": "그중 가장 큰 분류는?", "state": "mini_Seoul", "actions": ["Category tab과 Seoul selection을 유지한다", "직전 분류별 매출을 내림차순으로 해석한다"], "metric": "category_revenue", "operation": "argmax_category", "source": "mini_category", "evidence_states": ["mini_Seoul"], "expected": {"category": "Software", "value": "850", "unit": "KRW"}, "target_evidence": "linked_chart_reuse", "current_support": "category_followup_not_implemented"},
+    {"id": "S2.3", "question": "여기는?", "state": "mini_Busan", "actions": ["Region tab으로 돌아가 Seoul 선택을 해제하고 Busan만 선택한다", "Category tab으로 전환한다", "연결 table의 region IN Busan 성공 응답과 Chat selection을 확인한다", "직전 argmax_category operation을 이어서 질문한다"], "metric": "category_revenue", "operation": "argmax_category", "source": "mini_category", "evidence_states": ["mini_Busan"], "expected": {"category": "Software", "value": "500", "unit": "KRW"}, "target_evidence": "state_changed_linked_chart_reuse", "current_support": "state_changed_category_followup_not_implemented"},
+    {"id": "S2.4", "question": "이전 지역 결과도 보여줘", "state": "mini_Busan", "actions": ["현재 BI는 Busan으로 유지한다", "같은 session S2.2의 Seoul argmax_category 근거를 명시 재사용한다"], "metric": "category_revenue", "operation": "argmax_category", "source": "mini_category", "evidence_states": ["mini_Seoul"], "expected": {"category": "Software", "value": "850", "unit": "KRW"}, "target_evidence": "owned_previous_region_reuse", "current_support": "history_category_retrieval_not_implemented"},
+    {"id": "S3.1", "question": "지금 상품의 단위원가는?", "state": "cost_A_feb", "actions": ["S1과 같은 main_story session을 유지한다", "상품 수익성 tab에서 A·2026-02로 명시 변경한다", "실제 chart-data 성공과 Chat 범위를 확인한다", "이전 마진율 의도를 단위원가로 대체한다"], "metric": "unit_cost", "operation": "weighted_ratio", "source": "cost_profit", "evidence_states": ["cost_A_feb"], "expected": {"value": "120", "unit": "KRW/ea"}, "target_evidence": "chart_reuse", "current_support": "saved_cost_unit_cost_followup_only"},
+    {"id": "S3.2", "question": "전월보다 얼마나 올랐어?", "state": "cost_A_feb", "actions": ["A·2월을 유지한다", "이미 있는 현재/직전 월 accepted summary를 사용한다", "summary가 없으면 Send의 승인된 발행 workflow에서만 bounded 조회한다", "전월 비교 chart는 월 filter 제외이므로 1월/2월을 각각 명시 구별한다"], "metric": "unit_cost_difference", "operation": "current_minus_previous_closed_month", "source": "cost_period_comparison", "evidence_states": ["cost_A_feb", "cost_A_jan"], "expected": {"current": "120", "previous": "100", "value": "20", "unit": "KRW/ea"}, "target_evidence": "approved_workflow_derived", "current_support": "period_comparison_function_not_implemented"},
+    {"id": "S3.3", "question": "그 비율은?", "state": "cost_A_feb", "actions": ["같은 accepted 기간 비교 결과를 사용한다", "새 업무 query/MCP 없이 직전 비교 기준 1월로 증가율을 계산한다"], "metric": "unit_cost_change_pct", "operation": "relative_change_from_previous", "source": "cost_period_comparison", "evidence_states": ["cost_A_feb", "cost_A_jan"], "expected": {"current": "120", "previous": "100", "value": "20", "unit": "percent"}, "target_evidence": "accepted_derived_reuse", "current_support": "period_comparison_function_not_implemented"},
+    {"id": "S3.4", "question": "왜 올랐지?", "state": "cost_A_feb", "actions": ["같은 비교 근거를 보존한다", "관측된 변화와 원인을 구별하고 공급자·환율·구매가 원인을 만들지 않는다"], "metric": "unit_cost_cause", "operation": "explain_limit", "source": "cost_period_comparison", "evidence_states": ["cost_A_feb", "cost_A_jan"], "expected": {"status": "needs_data", "cause": null, "observed_change": "20", "unit": "KRW/ea"}, "target_evidence": "accepted_derived_limit", "current_support": "cost_cause_limitation_formatter_only_no_period_comparison"}
+  ],
+  "same_question_pairs": [
+    {"id": "P-margin", "question": "마진율은?", "metric": "margin_pct", "operation": "scalar", "source": "cost_profit", "states": ["cost_A_feb", "cost_B_feb"], "expected": [{"value": "40", "unit": "percent"}, {"value": "30", "unit": "percent"}], "masked_current_state": "clarify", "masking": "Two owned candidate scopes A/B remain; hide current-state pointer, candidate current flag, informative ordering and freshness hints. No completed turn uniquely selects A/B."},
+    {"id": "P-region", "question": "여기는?", "metric": "category_revenue", "operation": "argmax_category", "source": "mini_category", "states": ["mini_Seoul", "mini_Busan"], "expected": [{"category": "Software", "value": "850", "unit": "KRW"}, {"category": "Software", "value": "500", "unit": "KRW"}], "masked_current_state": "clarify", "masking": "History supplies argmax(category revenue) but not the new region; keep both owned region candidates, hide current selection, order and time proxies."}
+  ],
+  "negative_cases": [
+    {"id": "N-month-missing", "change": "cost month absent", "expected": "needs_input", "guard": "no_implicit_latest_month"},
+    {"id": "N-product-missing", "change": "cost product selection cleared", "expected": "use_all_approved_A_B_not_A", "guard": "all_product_scope"},
+    {"id": "N-ambiguous-metric", "change": "same metric question without unique previous completed operation", "expected": "clarify", "guard": "no_guess_between_profit_margin_unit_cost"},
+    {"id": "N-cleared-region", "change": "pie selection and native region both cleared", "expected": "all_regions_not_last_Seoul", "guard": "no_stale_selection"},
+    {"id": "N-native-vs-selection", "change": "native region Seoul but accepted pie cross-filter Busan", "expected": "registered_selection_Busan_precedes_native", "guard": "typed_selection_precedence"},
+    {"id": "N-late-response", "change": "A chart response arrives after B state commit", "expected": "A_remains_historical_not_B_current", "guard": "request_scope_not_latest_response_time"},
+    {"id": "N-session", "change": "different session same workspace same value", "expected": "deny", "guard": "session_ownership"},
+    {"id": "N-workspace", "change": "different workspace matching source name", "expected": "deny", "guard": "workspace_ownership"},
+    {"id": "N-source", "change": "right numeric value wrong dataset/chart source", "expected": "reject_evidence", "guard": "source_binding_required"},
+    {"id": "N-month-exclusion", "change": "all-completed-months comparison chart presented as February-only aggregate", "expected": "reject_evidence", "guard": "actual_query_scope"},
+    {"id": "N-revoked", "change": "source authorization revoked after AER stored", "expected": "deny_reuse", "guard": "current_read_policy"},
+    {"id": "N-stale", "change": "candidate exceeds configured freshness deadline", "expected": "exclude_or_explicit_refresh_never_silent_current", "guard": "no_unbounded_cached_reuse"},
+    {"id": "N-no-baseline", "change": "previous closed month missing or unit_cost zero", "expected": "needs_data_or_undefined_ratio_not_zero_percent", "guard": "no_fabricated_denominator"},
+    {"id": "N-model-failure", "change": "model timeout or malformed JSON", "expected": "explicit_failure_or_marked_fallback", "guard": "no_invented_evidence"},
+    {"id": "N-reload", "change": "reload or GET of stored comparison", "expected": "zero_new_business_query_and_MCP", "guard": "explicit_execution_only"},
+    {"id": "N-cause", "change": "question asks why with only aggregate difference", "expected": "needs_data", "guard": "observational_not_causal"}
+  ],
+  "model_boundary": {
+    "baseline": "current_user_question_only",
+    "resolver_target": "approved_metadata_and_opaque_scope_references_only_after_D3_gate",
+    "metadata_approval_status": "pending_separate_payload_capture_and_policy_review",
+    "never_include": ["gold_chart", "gold_values", "gold_turn_id", "expected", "oracle", "credential", "raw_row", "unapproved_dimension", "identifier", "sensitive", "hidden_current_flag"],
+    "numeric_positive_fixture_is_separate": true,
+    "egress_cases": [
+      {"id": "A_feb", "fixture": "cost_facts/base", "rows": 2, "allowlisted": true, "expected": "denied_small_cohort", "payload": null},
+      {"id": "B_feb", "fixture": "cost_facts/base", "rows": 1, "allowlisted": true, "expected": "denied_small_cohort", "payload": null},
+      {"id": "Seoul_categories", "fixture": "mini_erp_v1", "group_rows": [2, 2], "allowlisted": true, "expected": "denied_small_cohort", "payload": null},
+      {"id": "Busan_categories", "fixture": "mini_erp_v1", "group_rows": [1, 1, 1], "allowlisted": true, "expected": "denied_small_cohort", "payload": null},
+      {"id": "four_rows", "fixture": "egress_facts/four", "rows": 4, "allowlisted": true, "expected": "denied_small_cohort", "payload": null},
+      {"id": "five_rows", "fixture": "egress_facts/five", "rows": 5, "allowlisted": true, "expected": "allowed_aggregate_only", "payload": {"revenue": "199", "contributing_rows": 5}},
+      {"id": "default_deny", "fixture": "egress_facts/five", "rows": 5, "allowlisted": false, "expected": "denied_not_allowlisted", "payload": null},
+      {"id": "identifier", "fixture": "egress_facts/five", "rows": 5, "allowlisted": true, "expected": "denied_identifier", "payload": null},
+      {"id": "sensitive", "fixture": "egress_facts/five", "rows": 5, "allowlisted": true, "expected": "denied_sensitive", "payload": null},
+      {"id": "derived_small", "fixture": "egress_facts/five/y", "rows": 2, "allowlisted": true, "expected": "denied_small_cohort", "payload": null}
+    ]
+  }
+}

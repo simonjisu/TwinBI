@@ -1,0 +1,22 @@
+{
+  "company": "TwinBI Korea",
+  "currency": "KRW",
+  "rows": [
+    {
+      "month": "2026-01",
+      "net_revenue": "800.00",
+      "invoice_revenue": "1000.00",
+      "refund_revenue": "-200.00",
+      "document_count": 2,
+      "product_line_count": 2
+    },
+    {
+      "month": "2026-02",
+      "net_revenue": "500.00",
+      "invoice_revenue": "500.00",
+      "refund_revenue": "0.00",
+      "document_count": 1,
+      "product_line_count": 1
+    }
+  ]
+}

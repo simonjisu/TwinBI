@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check runtime ownership with temporary settings and Docker/model mocks only."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+script = Path(__file__).with_name("runtime.sh").read_text()
+preflight = script.split("\nimages=$(compose config --images)", 1)[0]
+startup = script.split("\nif ! docker info", 1)[1].split("\nmanifest_file=", 1)[0]
+assert preflight != script and startup != script, "runtime startup boundary moved"
+assert "--force-recreate" not in startup, "unconditional recreation returned"
+mock = r'''
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ["MOCK_CALLS"], "a") as log:
+    log.write(json.dumps([pathlib.Path(sys.argv[0]).name, *args]) + "\n")
+if pathlib.Path(sys.argv[0]).name == "agent.sh":
+    sys.exit(0)
+operation = args[0]
+if operation == os.environ.get("MOCK_FAILURE"):
+    sys.exit(74)
+if operation == "compose":
+    if "config" in args:
+        settings = pathlib.Path(args[args.index("--env-file") + 1]).read_text()
+        values = dict(line.split("=", 1) for line in settings.splitlines())
+        print(json.dumps({"name": values["TWINBI_PROJECT_NAME"]}))
+    elif "up" in args:
+        sys.exit(73)  # Stop before the fixture gate.
+    else:
+        sys.exit(75)
+elif operation == "ps":
+    assert "stop" not in args
+    if "label=com.docker.compose.project" in args:
+        assert "-aq" in args, "stopped containers were excluded"
+        print("\n".join(str(i) for i in range(len(json.loads(os.environ["MOCK_OWNERS"])))))
+elif operation == "inspect":
+    assert args[1:3] == ["-f", "{{json .Config.Labels}}"], "inspected more than labels"
+    print(json.dumps(json.loads(os.environ["MOCK_OWNERS"])[int(args[-1])]))
+elif operation != "info":
+    sys.exit(75)
+'''
+project_key = "com.docker.compose.project"
+directory_key = "com.docker.compose.project.working_dir"
+with tempfile.TemporaryDirectory(prefix="twinbi-project-") as folder:
+    base = Path(folder)
+    calls = base / "calls"
+    executable = f"#!{sys.executable}\n" + mock
+    (base / "docker").write_text(executable)
+    (base / "docker").chmod(0o700)
+    roots = [base / "first checkout", base / "second checkout"]
+    for root in roots:
+        (root / "scripts").mkdir(parents=True)
+        (root / "runtime").mkdir()
+        (root / "scripts/runtime.sh").write_text(preflight + "\nif ! docker info" + startup)
+        (root / "scripts/agent.sh").write_text(executable)
+        (root / "scripts/agent.sh").chmod(0o700)
+
+    def run(root, owners=(), failure="", allowed=False):
+        calls.write_text("")
+        result = subprocess.run(["sh", str(root / "scripts/runtime.sh")], capture_output=True,
+                                text=True, env={**os.environ, "PATH": f"{base}:{os.environ['PATH']}",
+                                               "MOCK_CALLS": str(calls), "MOCK_OWNERS": json.dumps(owners),
+                                               "MOCK_FAILURE": failure})
+        observed = [json.loads(line) for line in calls.read_text().splitlines()]
+        started = [call for call in observed if call[0] == "agent.sh" or "up" in call or "stop" in call]
+        assert result.returncode == (73 if allowed else 1 if not failure else 74), (result.returncode, result.stderr)
+        assert bool(started) == allowed, "ownership rejection started or stopped a service"
+        assert all(call[0] == "agent.sh" or call[1] == "compose" for call in started), "unexpected mutation"
+        assert result.stdout == "", "settings leaked to stdout"
+        for line in (root / "runtime/.env").read_text().splitlines():
+            name, value = line.split("=", 1)
+            if "PASSWORD" in name or "SECRET" in name:
+                assert value not in result.stderr, "secret leaked to stderr"
+        return result
+
+    for root in roots:
+        run(root, allowed=True)
+        assert (root / "runtime/.env").read_text().startswith("TWINBI_PROJECT_NAME=twinbi\n")
+
+    root = roots[0]
+    env_file = root / "runtime/.env"
+    env_file.write_bytes(env_file.read_bytes().replace(b"TWINBI_PROJECT_NAME=twinbi\n",
+                                                     b"TWINBI_PROJECT_NAME=twinbi-v2-123\n"))
+    original = env_file.read_bytes()
+    owner = {project_key: "twinbi-v2-123", directory_key: str(root / "runtime")}
+    run(root, [owner], allowed=True)
+    run(root, [{project_key: "ordinary-app", directory_key: "/other app"}], allowed=True)
+    run(root, [{project_key: "ordinary-app"}], allowed=True)
+    run(root, [{**owner, directory_key: str(roots[1] / "runtime")}])
+    run(root, [owner, {**owner, project_key: "twinbi"}])
+    run(root, [{project_key: "twinbi-v2-456", directory_key: "/old checkout/runtime",
+                "com.docker.compose.service": "app-db"}])
+    run(root, [{project_key: owner[project_key]}])
+    for failure in ("ps", "inspect"):
+        run(root, [owner], failure=failure)
+    assert env_file.read_bytes() == original, "existing settings changed"
+
+print("Runtime fixed project, preserved settings, ownership, fail-closed queries, and pre-start guards passed")

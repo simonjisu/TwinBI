@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Offline cache-fence checks; optionally execute original Superset command ASTs.
+
+Usage: python3 -B scripts/validate-filter-context [--superset-source /path/to/superset]
+No App imports, service startup, DB/cache connections, or model calls.
+"""
+import argparse
+import ast
+import asyncio
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace as NS
+from typing import cast
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--superset-source", type=Path)
+args = parser.parse_args()
+
+
+class HTTPException(Exception):
+    def __init__(self, status_code, detail):
+        self.status_code, self.detail = status_code, detail
+
+
+def functions(path, names, namespace):
+    tree = ast.parse(path.read_text())
+    selected = [node for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
+    assert {node.name for node in selected} == set(names)
+    module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+                             *selected], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
+
+
+env = {"parse_qs": parse_qs, "json": json, "hashlib": hashlib, "HTTPException": HTTPException,
+       "os": os, "urlsplit": urlsplit, "REGION_FILTER_ID": "NATIVE_FILTER-region"}
+functions(ROOT / "runtime/api/app.py", ["filter_state_upstream_query", "relay_filter_state",
+    "normalize_superset_state", "normalize_region_filter", "normalize_chart_selection",
+    "mask_has_query_state", "require_owned_filter_key", "filter_state_key"], env)
+fence = env["filter_state_upstream_query"]
+cost_env = {"json": json, "SourceRejected": type("SourceRejected", (Exception,), {})}
+cost_path = ROOT / "runtime/api/cost_context.py"
+cost_env["COST_FILTERS"] = next(ast.literal_eval(node.value) for node in ast.parse(cost_path.read_text()).body
+    if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "COST_FILTERS"
+                                          for target in node.targets))
+functions(cost_path, ["normalize_cost_mask"], cost_env)
+BASE = dict(workspace_id="workspace", user_id="reader", session_id="session", dashboard_id=3,
+            region_chart_id=None, kind="mini_erp")
+
+
+def namespace(tab="1", **changes):
+    return parse_qs(fence(urlencode({"tab_id": tab}), NS(**(BASE | changes))))["tab_id"][0]
+
+
+class Checks(unittest.TestCase):
+    def test_stable_and_all_context_dimensions(self):
+        initial = namespace()
+        self.assertEqual(initial, namespace())
+        self.assertGreaterEqual(int(initial), 1 << 256)
+        values = [initial, namespace("2"), namespace(session_id="other"), namespace(user_id="other"),
+                  namespace(workspace_id="other"), namespace(dashboard_id=4)]
+        self.assertEqual(len(set(values)), len(values))
+        self.assertNotEqual(namespace(dashboard_id="3"), initial)  # typed JSON context
+        self.assertNotEqual(namespace(workspace_id="a;b", user_id="c"),
+                            namespace(workspace_id="a", user_id="b;c"))
+
+    def test_existing_string_domain_and_query_bytes(self):
+        for tab in ("0", "01", "text", "한 글", "a&b=1", "x" * 128):
+            with self.subTest(tab=tab):
+                self.assertTrue(namespace(tab).isascii())
+                self.assertTrue(namespace(tab).isdecimal())
+                self.assertNotEqual(namespace(tab), tab)
+        query = "other=%2f+%20&tab%5Fid=1&other=two&&empty=&bare"
+        self.assertEqual(fence(query, NS(**BASE)),
+                         "other=%2f+%20&tab%5Fid=" + namespace() + "&other=two&&empty=&bare")
+        self.assertEqual(fence("other=%2F", NS(**BASE)), "other=%2F")
+
+    def test_duplicates_and_invalid_lengths(self):
+        for query in ("tab_id=1&tab_id=2", "tab_id=1&tab%5Fid=1", "tab_id=", "tab_id=" + "x" * 129):
+            with self.subTest(query=query), self.assertRaises(HTTPException) as error:
+                fence(query, NS(**BASE))
+            self.assertEqual(error.exception.status_code, 422)
+
+    def relay(self, query="tab_id=1", method="POST", *, owned=True, key_owned=True, kind="mini_erp",
+              observed=None, upstream_body=b'{"key":"issued"}', raw_body=None):
+        if observed is None:
+            observed = NS(forward=[], applied=[], normalized=[])
+        dashboard = NS(**(BASE | {"kind": kind}))
+        raw = raw_body if raw_body is not None else b'{ "value": "{}" }'
+        async def body():
+            return raw
+        async def pool(function, *items):
+            return function(*items)
+        def normalize(value, tab, *rest):
+            observed.normalized.append(tab)
+            return cost_env["normalize_cost_mask"](value, tab)
+        def forward(*items):
+            observed.forward.append(items)
+            return 201, [("Content-Type", "application/json")], upstream_body
+        connection = NS(execute=lambda *a: NS(fetchone=lambda: (1,) if key_owned else None))
+        bindings = dict(current_session=lambda request: ("cookie", "reader"),
+            connect=lambda: nullcontext(connection), find_relay_dashboard=lambda *a: dashboard if owned else None,
+            MAX_STATE_BODY=65536, SupersetFilterState=object, invalid_body=lambda model, data: NS(value=json.loads(data)["value"]),
+            normalize_cost_mask=normalize, run_in_threadpool=pool, verify_binding=lambda *a: None,
+            forward_superset_request=forward, apply_filter_state=lambda *a: observed.applied.append(a),
+            upstream_response=lambda *a: a, SourceRejected=cost_env["SourceRejected"],
+            source_http_error=lambda error: HTTPException(422, "invalid cost state"),
+            SupersetError=type("SupersetError", (Exception,), {}), psycopg=NS(Error=type("PGError", (Exception,), {})))
+        # Spy on the unchanged normalizer's raw-tab input, executing its real body.
+        original = env["normalize_superset_state"]
+        def mini(value, tab, chart):
+            observed.normalized.append(tab)
+            return original(value, tab, chart)
+        bindings["normalize_superset_state"] = mini
+        request = NS(headers={"origin": "http://localhost:5173", "content-type": "application/json"},
+                     body=body, query_params={k: v[-1] for k, v in parse_qs(query, keep_blank_values=True).items()},
+                     url=NS(path="/api/v1/dashboard/3/filter_state" + ("/issued" if method == "PUT" else ""), query=query))
+        with patch.dict(env, bindings), patch.dict(os.environ, {"TWINBI_PUBLIC_ORIGIN": "http://localhost:5173"}):
+            result = asyncio.run(env["relay_filter_state"](request, "3", method, "issued" if method == "PUT" else None))
+        return observed, result, raw, request
+
+    def test_post_put_forward_only_namespace(self):
+        for method in ("POST", "PUT"):
+            for kind in ("mini_erp", "cost"):
+                observed, result, raw, request = self.relay("extra=%2F&tab_id=1&extra=two", method, kind=kind)
+                forwarded = observed.forward[0]
+                self.assertEqual(forwarded[0], method)
+                self.assertEqual(forwarded[1], request.url.path + "?extra=%2F&tab_id=" + namespace() + "&extra=two")
+                self.assertIs(forwarded[2], raw)
+                self.assertIs(forwarded[3], request.headers)
+                self.assertEqual(observed.normalized, ["1"])
+                self.assertEqual(observed.applied[0][4:7], ("issued", [], None))
+                self.assertEqual(observed.applied[0][7], hashlib.sha256(raw).hexdigest())
+                self.assertEqual(json.loads(result[2]), {"key": "issued", **({"message": "issued"} if method == "PUT" else {})})
+
+    def test_original_absent_empty_guard_and_zero_allowed(self):
+        for kind in ("mini_erp", "cost"):
+            for query in ("", "tab_id=", "tab_id=" + "x" * 129):
+                with self.subTest(kind=kind, query=query), self.assertRaises(HTTPException) as error:
+                    self.relay(query, kind=kind)
+                self.assertEqual(error.exception.status_code, 422)
+        observed, *_ = self.relay("tab_id=0")
+        self.assertEqual(observed.normalized, ["0"])
+        self.assertIn("tab_id=" + namespace("0"), observed.forward[0][1])
+
+    def test_ownership_guards(self):
+        for options in ({"owned": False}, {"method": "PUT", "key_owned": False}):
+            observed = NS(forward=[], applied=[], normalized=[])
+            with self.subTest(options=options), self.assertRaises(HTTPException) as error:
+                self.relay(**options, observed=observed)
+            self.assertEqual(error.exception.status_code, 404)
+            self.assertEqual(observed.forward, [])
+            self.assertEqual(observed.applied, [])
+
+    def test_verified_put_keeps_frontend_key_and_final_normalized_choice(self):
+        observed = NS(forward=[], applied=[], normalized=[])
+        for region in ("Seoul", "Busan"):
+            mask = {"NATIVE_FILTER-region": {"extraFormData": {"filters": [{"col": "region", "op": "IN", "val": [region]}]}, "filterState": {"value": [region]}}}
+            raw = json.dumps({"value": json.dumps(mask)}).encode()
+            _, result, *_ = self.relay(method="PUT", observed=observed, raw_body=raw)
+            frontend = json.loads(result[2])
+            self.assertEqual(frontend["message"], frontend["key"])
+        self.assertEqual(observed.applied[-1][5][0]["values"], ["Busan"])
+        self.assertEqual([call[0] for call in observed.forward], ["PUT", "PUT"])
+
+    def test_changed_put_key_and_invalid_response_fail_closed(self):
+        for body, status in ((b'{"key":"new-context"}', 409), (b'{}', 502), (b'not-json', 502)):
+            observed = NS(forward=[], applied=[], normalized=[])
+            with self.subTest(body=body), self.assertRaises(HTTPException) as error:
+                self.relay(method="PUT", observed=observed, upstream_body=body)
+            self.assertEqual(error.exception.status_code, status)
+            self.assertEqual(len(observed.forward), 1)
+            self.assertEqual(observed.applied, [])
+
+    @unittest.skipUnless(args.superset_source, "supply original Superset source for command AST checks")
+    def test_original_superset_commands_and_legacy_cache(self):
+        root = args.superset_source / "superset"
+        class Cache(dict):
+            def set(self, key, value):
+                self[key] = value
+        cache = Cache()
+        counter = iter(range(100))
+        commands = dict(cast=cast, session={"_id": "shared-bi-cookie"},
+            cache_manager=NS(filter_state_cache=cache), random_key=lambda: "new-" + str(next(counter)),
+            check_access=lambda value: None, get_user_id=lambda: 7,
+            cache_key=lambda *values: ";".join(str(value) for value in values),
+            TemporaryCacheAccessDeniedError=type("Denied", (Exception,), {}))
+        for name, digest in (("create", "9a51e9465c3b847e1c0f7235886ad27caf878a8d0f82e309bb46e918319ae9ba"),
+                             ("update", "9787fbd93400f471a11f972fba8583eaf9822834cfadc3e4b478906e437ddbb5")):
+            path = root / "commands/dashboard/filter_state" / (name + ".py")
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            functions(path, [name], commands)
+        def post(tab, value):
+            return commands["create"](None, NS(tab_id=tab, value=value, resource_id=3))
+        legacy = post("1", "legacy")
+        self.assertEqual(post("1", "overwritten"), legacy)  # reproduces original shared-context reuse
+        before = dict(cache)
+        key = post(namespace(), "current")
+        self.assertNotEqual(key, legacy)
+        self.assertEqual(post(namespace(), "same-session"), key)
+        self.assertNotEqual(post(namespace(session_id="new"), "other-session"), key)
+        updated = commands["update"](None, NS(tab_id=namespace(), key=key, value="updated", resource_id=3))
+        self.assertEqual(updated, key)
+        copied = commands["update"](None, NS(tab_id=namespace(session_id="fresh"), key=legacy,
+                                               value="legacy-copy", resource_id=3))
+        self.assertNotEqual(copied, legacy)  # App must reject this changed-key PUT before applying state.
+        for old_key, old_value in before.items():
+            self.assertEqual(cache[old_key], old_value)
+        zero = post("0", "original-zero")
+        self.assertEqual(post("0", "zero-reuses"), zero)  # query '0' remains a string upstream
+        self.assertNotEqual(post(namespace("0"), "fenced-zero"), zero)
+
+
+unittest.main(argv=[__file__], verbosity=2)

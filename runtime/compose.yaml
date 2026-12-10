@@ -1,0 +1,362 @@
+name: ${TWINBI_PROJECT_NAME:?run ./scripts/runtime.sh first}
+
+x-superset-environment: &superset-environment
+  SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+  SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?run ./scripts/runtime.sh first}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+  TWINBI_PUBLIC_ORIGIN: http://localhost:${WEB_PORT:-5173}
+  TWINBI_SOURCE_POLICY_DIR: /app/source-policy
+  TWINBI_ODOO_COST_MAPPING_DIR: /app/odoo-cost-mapping
+
+x-superset: &superset
+  image: ${TWINBI_PROJECT_NAME}-superset:6.1.0
+  pull_policy: never
+  environment: *superset-environment
+  volumes:
+    - ./superset_config.py:/app/pythonpath/superset_config.py:ro
+    - ./api/source_policy.py:/app/pythonpath/source_policy.py:ro
+    - ./api/mini_erp_fixture.py:/app/pythonpath/mini_erp_fixture.py:ro
+    - ./api/odoo_cost_guard.py:/app/pythonpath/odoo_cost_guard.py:ro
+    - ./validate_e2_bi.py:/app/pythonpath/validate_e2_bi.py:ro
+    - ./odoo-cost-mapping:/app/odoo-cost-mapping:ro
+    - ${TWINBI_SOURCE_POLICY_DIR:-./source-policy}:/app/source-policy:ro
+  networks:
+    - runtime
+
+services:
+  odoo-cost-db:
+    image: postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    environment:
+      POSTGRES_USER: odoo
+      POSTGRES_PASSWORD: ${ODOO_COST_DB_PASSWORD:?run ./scripts/runtime.sh first}
+    volumes:
+      - odoo-cost-db-data:/var/lib/postgresql/data
+    networks: [runtime]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U odoo -d postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  odoo-cost-init:
+    image: odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd
+    environment: &odoo-cost-environment
+      HOST: odoo-cost-db
+      USER: odoo
+      PASSWORD: ${ODOO_COST_DB_PASSWORD:?run ./scripts/runtime.sh first}
+    entrypoint: ["python3", "/fixture/init.py"]
+    volumes:
+      - odoo-cost-files:/var/lib/odoo
+      - ./fixture/init-odoo-cost.py:/fixture/init.py:ro
+    depends_on:
+      odoo-cost-db: {condition: service_healthy}
+    networks: [runtime]
+    restart: "no"
+
+  odoo-cost-seed:
+    image: odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd
+    environment:
+      <<: *odoo-cost-environment
+      TWINBI_ODOO_COST_SANDBOX: "1"
+      TWINBI_ODOO_COST_ACTION: seed
+      TWINBI_ODOO_COST_ADMIN_PASSWORD: ${ODOO_COST_ADMIN_PASSWORD:?run ./scripts/runtime.sh first}
+      TWINBI_ODOO_COST_READER_PASSWORD: ${ODOO_COST_READER_PASSWORD:?run ./scripts/runtime.sh first}
+      TWINBI_ODOO_COST_MAPPING_DIR: /fixture/mapping
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - /entrypoint.sh odoo shell --database=twinbi_odoo19_community_cost_v1 --no-http --max-cron-threads=0 < /fixture/seed.py && python3 /fixture/prepare.py
+    volumes:
+      - odoo-cost-files:/var/lib/odoo
+      - ../validation/odoo19_community_cost_v1/seed.py:/fixture/seed.py:ro
+      - ./fixture/prepare-odoo-cost.py:/fixture/prepare.py:ro
+      - ./odoo-cost-mapping:/fixture/mapping:ro
+    depends_on:
+      odoo-cost-init: {condition: service_completed_successfully}
+    networks: [runtime]
+    restart: "no"
+
+  odoo-cost:
+    image: odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd
+    environment:
+      <<: *odoo-cost-environment
+      TWINBI_ODOO_COST_SANDBOX: "1"
+    entrypoint: ["python3", "/fixture/serve.py"]
+    volumes:
+      - odoo-cost-files:/var/lib/odoo
+      - ../validation/odoo19_community_cost_v1/serve.py:/fixture/serve.py:ro
+    ports: ["127.0.0.1:${ODOO_COST_PORT:-18069}:8069"]
+    depends_on:
+      odoo-cost-seed: {condition: service_completed_successfully}
+    networks: [runtime]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8069/web/login',timeout=5).read()"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  odoo-db:
+    image: postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: odoo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+    tmpfs:
+      - /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=512m
+    networks:
+      - runtime
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U odoo -d postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  odoo-init:
+    image: odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd
+    environment:
+      HOST: odoo-db
+      USER: odoo
+      PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+    command:
+      - --database=twinbi_odoo19_community_sales_v1
+      - --init=sale_management,l10n_kr
+      - --without-demo=True
+      - --stop-after-init
+      - --no-http
+    tmpfs:
+      - /var/lib/odoo:rw,noexec,nosuid,nodev,size=256m,uid=100,gid=101,mode=0700
+    depends_on:
+      odoo-db:
+        condition: service_healthy
+    networks:
+      - runtime
+    restart: "no"
+
+  odoo-fixture:
+    image: postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    environment:
+      PGHOST: odoo-db
+      PGPASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+    command: ["sh", "/fixture/prepare.sh"]
+    volumes:
+      - ./fixture/prepare-odoo-mapping.sh:/fixture/prepare.sh:ro
+      - ../validation/odoo19_community_sales_v1/fixture.sql:/fixture/fixture.sql:ro
+    depends_on:
+      odoo-init:
+        condition: service_completed_successfully
+    networks:
+      - runtime
+    restart: "no"
+
+  fixture-db:
+    image: postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    environment:
+      POSTGRES_DB: mini_erp_v1
+      POSTGRES_USER: twinbi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C
+    tmpfs:
+      - /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=256m
+    volumes:
+      - ../validation/mini_erp_v1/fixture.sql:/docker-entrypoint-initdb.d/001-mini-erp-v1.sql:ro
+      - ./fixture/init-roles.sh:/docker-entrypoint-initdb.d/002-source-roles.sh:ro
+    networks:
+      - runtime
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U twinbi -d mini_erp_v1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  managed-db:
+    image: postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    environment:
+      POSTGRES_DB: twinbi_managed
+      POSTGRES_USER: twinbi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+      MANAGED_INGEST_PASSWORD: ${MANAGED_INGEST_PASSWORD:?run ./scripts/runtime.sh first}
+      MANAGED_READER_PASSWORD: ${MANAGED_READER_PASSWORD:?run ./scripts/runtime.sh first}
+    volumes:
+      - managed-db-data:/var/lib/postgresql/data
+      - ./managed/init.sh:/docker-entrypoint-initdb.d/001-managed-roles.sh:ro
+    networks:
+      - runtime
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twinbi -d twinbi_managed"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  importer:
+    build: ./importer
+    network_mode: none
+    read_only: true
+    user: "65532:65532"
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      - import-exchange:/exchange
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; raise SystemExit(0 if os.path.exists('/exchange/importer.sock') else 1)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  app-db:
+    image: postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    environment:
+      POSTGRES_DB: twinbi_app
+      POSTGRES_USER: twinbi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+    volumes:
+      - app-db-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/001-create-superset-db.sql:ro
+    networks:
+      - runtime
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twinbi -d twinbi_app"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  superset-init:
+    <<: *superset
+    build: ./superset-image
+    command: ["/bin/sh", "-c", "superset db upgrade && superset init"]
+    depends_on:
+      app-db:
+        condition: service_healthy
+    restart: "no"
+
+  superset-bootstrap:
+    <<: *superset
+    profiles: ["bootstrap"]
+    environment:
+      <<: *superset-environment
+      SUPERSET_CONTROL_PASSWORD: ${SUPERSET_CONTROL_PASSWORD:?run ./scripts/runtime.sh first}
+      SUPERSET_QUERY_PASSWORD: ${SUPERSET_QUERY_PASSWORD:?run ./scripts/runtime.sh first}
+    command: ["python", "/app/pythonpath/bootstrap_dashboard.py"]
+    volumes:
+      - ./superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./api/source_policy.py:/app/pythonpath/source_policy.py:ro
+      - ./api/mini_erp_fixture.py:/app/pythonpath/mini_erp_fixture.py:ro
+      - ./api/odoo_cost_guard.py:/app/pythonpath/odoo_cost_guard.py:ro
+      - ./odoo-cost-mapping:/app/odoo-cost-mapping:ro
+      - ${TWINBI_SOURCE_POLICY_DIR:-./source-policy}:/app/source-policy:ro
+      - ./bootstrap_dashboard.py:/app/pythonpath/bootstrap_dashboard.py:ro
+      - ./bootstrap_cost_dashboard.py:/app/pythonpath/bootstrap_cost_dashboard.py:ro
+      - ./superset-assets:/app/pythonpath/superset-assets:ro
+
+  superset:
+    <<: *superset
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=5).read()"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
+
+  api:
+    build: ./api
+    environment:
+      DB_HOST: app-db
+      DB_NAME: twinbi_app
+      DB_USER: twinbi
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/runtime.sh first}
+      TWINBI_SESSION_SECRET: ${TWINBI_SESSION_SECRET:?run ./scripts/runtime.sh first}
+      TWINBI_SOURCE_SECRET: ${TWINBI_SOURCE_SECRET:?run ./scripts/runtime.sh first}
+      MANAGED_DB_HOST: managed-db
+      MANAGED_DB_NAME: twinbi_managed
+      MANAGED_INGEST_USER: twinbi_ingest
+      MANAGED_INGEST_PASSWORD: ${MANAGED_INGEST_PASSWORD:?run ./scripts/runtime.sh first}
+      MANAGED_READER_USER: twinbi_reader
+      MANAGED_READER_PASSWORD: ${MANAGED_READER_PASSWORD:?run ./scripts/runtime.sh first}
+      TWINBI_PUBLIC_ORIGIN: http://localhost:${WEB_PORT:-5173}
+      SUPERSET_INTERNAL_URL: http://superset:8088
+      SUPERSET_CONTROL_USERNAME: twinbi_control
+      SUPERSET_CONTROL_PASSWORD: ${SUPERSET_CONTROL_PASSWORD:?run ./scripts/runtime.sh first}
+      SUPERSET_QUERY_PASSWORD: ${SUPERSET_QUERY_PASSWORD:?run ./scripts/runtime.sh first}
+      TWINBI_SOURCE_POLICY_DIR: /app/source-policy
+      TWINBI_ODOO_MAPPING_DIR: /app/odoo-mapping
+      TWINBI_ODOO_COST_MAPPING_DIR: /app/odoo-cost-mapping
+      TWINBI_AGENT_BASE_URL: http://host.docker.internal:${TWINBI_AGENT_PORT:-11434}/v1
+      TWINBI_AGENT_MODEL: ${TWINBI_AGENT_MODEL_ALIAS:-twinbi-local}
+      TWINBI_AGENT_TIMEOUT_SECONDS: 20
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      app-db:
+        condition: service_healthy
+      managed-db:
+        condition: service_healthy
+      importer:
+        condition: service_healthy
+      odoo-fixture:
+        condition: service_completed_successfully
+      odoo-cost-seed:
+        condition: service_completed_successfully
+    volumes:
+      - import-exchange:/exchange
+      - ${TWINBI_SOURCE_POLICY_DIR:-./source-policy}:/app/source-policy:ro
+      - ../validation/odoo19_community_sales_v1:/app/odoo-mapping:ro
+      - ./odoo-cost-mapping:/app/odoo-cost-mapping:ro
+    networks:
+      - runtime
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  web:
+    build: ./web
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - runtime
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  gateway:
+    image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+    depends_on:
+      api:
+        condition: service_healthy
+      superset:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:8080"
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - runtime
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  odoo-cost-db-data:
+  odoo-cost-files:
+  app-db-data:
+  managed-db-data:
+  import-exchange:
+
+networks:
+  runtime:

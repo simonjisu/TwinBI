@@ -1,0 +1,13 @@
+database_name: mini_erp_v1
+sqlalchemy_uri: postgresql+psycopg2://twinbi:XXXXXXXXXX@fixture-db:5432/mini_erp_v1
+cache_timeout: null
+expose_in_sqllab: false
+allow_run_async: false
+allow_ctas: false
+allow_cvas: false
+allow_dml: false
+allow_csv_upload: false
+impersonate_user: false
+extra: {}
+uuid: 2d713078-7c64-4c20-bc35-544b73af424f
+version: 1.0.0

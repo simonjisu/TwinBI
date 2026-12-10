@@ -1,0 +1,70 @@
+dashboard_title: Mini ERP v1
+slug: mini-erp-v1
+description: Tracked mini_erp_v1 dashboard
+css: ''
+published: true
+uuid: a7489439-15c0-47bd-9608-12cb31b13679
+position:
+  DASHBOARD_VERSION_KEY: v2
+  ROOT_ID: {id: ROOT_ID, type: ROOT, children: [GRID_ID]}
+  GRID_ID: {id: GRID_ID, type: GRID, parents: [ROOT_ID], children: [TABS-main]}
+  HEADER_ID: {id: HEADER_ID, type: HEADER, meta: {text: Mini ERP v1}}
+  TABS-main: {id: TABS-main, type: TABS, parents: [ROOT_ID, GRID_ID], children: [TAB-region, TAB-category], meta: {}}
+  TAB-region:
+    id: TAB-region
+    type: TAB
+    parents: [ROOT_ID, GRID_ID, TABS-main]
+    children: [ROW-region]
+    meta: {defaultText: Tab title, placeholder: Tab title, text: Region ranking}
+  ROW-region:
+    id: ROW-region
+    type: ROW
+    parents: [ROOT_ID, GRID_ID, TABS-main, TAB-region]
+    children: [CHART-region, CHART-category-context]
+    meta: {background: BACKGROUND_TRANSPARENT}
+  CHART-region:
+    id: CHART-region
+    type: CHART
+    parents: [ROOT_ID, GRID_ID, TABS-main, TAB-region, ROW-region]
+    children: []
+    meta: {chartId: 1, height: 50, width: 6, sliceName: Revenue by region, uuid: a9b4aee2-192d-4186-b909-0f0e80442f2f}
+  CHART-category-context:
+    id: CHART-category-context
+    type: CHART
+    parents: [ROOT_ID, GRID_ID, TABS-main, TAB-region, ROW-region]
+    children: []
+    meta: {chartId: 2, height: 50, width: 6, sliceName: Category revenue and margin, uuid: d9503927-6439-4bfb-89c9-9c9a52cc0c66}
+  TAB-category:
+    id: TAB-category
+    type: TAB
+    parents: [ROOT_ID, GRID_ID, TABS-main]
+    children: [ROW-category]
+    meta: {defaultText: Tab title, placeholder: Tab title, text: Category margin}
+  ROW-category:
+    id: ROW-category
+    type: ROW
+    parents: [ROOT_ID, GRID_ID, TABS-main, TAB-category]
+    children: [CHART-category]
+    meta: {background: BACKGROUND_TRANSPARENT}
+  CHART-category:
+    id: CHART-category
+    type: CHART
+    parents: [ROOT_ID, GRID_ID, TABS-main, TAB-category, ROW-category]
+    children: []
+    meta: {chartId: 2, height: 50, width: 12, sliceName: Category revenue and margin, uuid: d9503927-6439-4bfb-89c9-9c9a52cc0c66}
+metadata:
+  color_scheme: supersetColors
+  default_filters: '{}'
+  refresh_frequency: 0
+  native_filter_configuration:
+    - id: NATIVE_FILTER-region
+      name: Region
+      filterType: filter_select
+      targets:
+        - {column: {name: region}, datasetUuid: 982d8f00-acde-4bd1-9463-50e1d09ecbcb}
+      defaultDataMask: {extraFormData: {}, filterState: {}, ownState: {}}
+      controlValues: {defaultToFirstItem: false, enableEmptyFilter: false, inverseSelection: false, multiSelect: true, searchAllOptions: false}
+      cascadeParentIds: []
+      scope: {rootPath: [ROOT_ID], excluded: []}
+      type: NATIVE_FILTER
+version: 1.0.0

@@ -35,6 +35,23 @@ def require(condition, reason):
         raise SourceRejected("odoo_cost_" + reason)
 
 
+def policy_rows_match(actual, expected, server_version):
+    if actual == expected:
+        return True
+    if not 170000 <= server_version < 180000:
+        return False
+    # PG17 deparses this exact varchar[] -> text[] cast element by element.
+    fields = ("property_cost_method", "property_valuation",
+              "property_account_expense_categ_id", "property_stock_valuation_account_id")
+    old = "((ARRAY[" + ", ".join(f"'{f}'::character varying" for f in fields) + "])::text[])"
+    new = "(ARRAY[" + ", ".join(f"('{f}'::character varying)::text" for f in fields) + "])"
+    compatible = [list(row) for row in expected]
+    for row in compatible:
+        if row[0] == "ir_default" and isinstance(row[3], str) and row[3].count(old) == 1:
+            row[3] = row[3].replace(old, new)
+    return actual == compatible
+
+
 def check_cost(cursor):
     """No writes, user SQL, new connections, or ORM. Runs before every live read."""
     spec = contract()
@@ -68,7 +85,10 @@ def check_cost(cursor):
         AND c.relname=ANY(%s) AND (0=ANY(p.polroles) OR EXISTS
         (SELECT 1 FROM pg_roles r WHERE r.oid=ANY(p.polroles) AND pg_has_role(current_user,r.oid,'MEMBER')))
         ORDER BY c.relname,p.polname""", (list(spec["rls"]),))
-    require([list(r) for r in policies] == spec["policies"], "rls_policy_changed")
+    policy_rows = [list(r) for r in policies]
+    if policy_rows != spec["policies"]:
+        version = rows(cursor, "SELECT current_setting('server_version_num')::integer")[0][0]
+        require(policy_rows_match(policy_rows, spec["policies"], version), "rls_policy_changed")
     columns = rows(cursor, """SELECT c.relname,a.attname FROM pg_class c
         JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
         WHERE n.nspname='public' AND c.relname=ANY(%s) AND a.attnum>0 AND NOT a.attisdropped

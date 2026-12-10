@@ -232,3 +232,8 @@ dev_docs
 simulation
 tmp/
 *.ipynb
+
+# Local demo credentials, model state, builds and generated evidence
+/runtime/.agent/
+/runtime/web/dist/
+/runtime/mini_erp_v1.manifest.json*

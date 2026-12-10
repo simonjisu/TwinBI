@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 0 ]; then
+    echo 'Usage: ./scripts/validate-workflow-editor (local synthetic runtime only)' >&2
+    exit 64
+fi
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+compose() {
+    env -u TWINBI_PROJECT_NAME -u COMPOSE_PROJECT_NAME -u POSTGRES_PASSWORD -u WEB_PORT -u ODOO_COST_PORT \
+        docker compose --env-file "$root/runtime/.env" -f "$root/runtime/compose.yaml" "$@"
+}
+compose exec -T web npm test
+compose exec -T web node --experimental-strip-types validate-editor.mjs --ports | compose exec -T api python -c '
+import json, sys
+from workflow_graph import PORTS
+expected = {name: {".".join(path): kind for path, kind in ports.items()} for name, ports in PORTS.items()}
+assert json.load(sys.stdin) == expected, "W4 UI port hint drift: match trusted server PORTS before shipping"
+print("W4 first-three trusted port hint drift: PASS")
+'
+web_port=$(sed -n 's/^WEB_PORT=//p' "$root/runtime/.env")
+python3 - "$web_port" <<'PY'
+import sys, urllib.request
+base = "http://127.0.0.1:" + sys.argv[1]
+for route in ("/chat/?dashboard=2", "/sources/?dashboard=2", "/workflows?dashboard=2", "/workflows/?dashboard=2"):
+    with urllib.request.urlopen(base + route, timeout=10) as response:
+        body = response.read().decode()
+        assert response.status == 200 and "/chat/assets/" in body
+        assert "dashboard=2" in response.url, response.url
+print("W4 direct/reload/query-preserving gateway routes: PASS")
+PY

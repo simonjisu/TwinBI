@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Pure regression for one observed PostgreSQL17 policy deparse spelling."""
+import copy
+import json
+from pathlib import Path
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'runtime/api'))
+from odoo_cost_guard import policy_rows_match
+
+# Captured pg_get_expr output from a real PG16 archive restored into PG17.6.
+PG17 = """(((company_id IS NULL) OR (company_id = 1)) AND (EXISTS ( SELECT 1
+   FROM ir_model_fields f
+  WHERE ((f.id = ir_default.field_id) AND ((((f.model)::text = 'product.category'::text) AND ((f.name)::text = ANY (ARRAY[('property_cost_method'::character varying)::text, ('property_valuation'::character varying)::text, ('property_account_expense_categ_id'::character varying)::text, ('property_stock_valuation_account_id'::character varying)::text]))) OR (((f.model)::text = 'product.template'::text) AND ((f.name)::text = 'property_account_expense_id'::text)))))))"""
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.expected = json.loads((ROOT / 'runtime/odoo-cost-mapping/mapping.json').read_text())['policies']
+        self.actual = copy.deepcopy(self.expected)
+        self.index = next(i for i, r in enumerate(self.actual) if r[0] == 'ir_default')
+        self.actual[self.index][3] = PG17
+
+    def test_observed_pg17_exact_variant(self):
+        self.assertTrue(policy_rows_match(self.actual, self.expected, 170006))
+
+    def test_original_policy_unchanged_all_versions(self):
+        for v in (160015,170006,180000):
+            self.assertTrue(policy_rows_match(self.expected, self.expected, v))
+
+    def test_variant_not_accepted_on_other_versions(self):
+        for v in (160015,180000):
+            self.assertFalse(policy_rows_match(self.actual, self.expected, v))
+
+    def test_company_scope_mutation_rejected(self):
+        self.actual[self.index][3] = PG17.replace('(company_id = 1)', '(company_id = 2)')
+        self.assertFalse(policy_rows_match(self.actual, self.expected, 170006))
+
+    def test_allowed_field_mutation_rejected(self):
+        self.actual[self.index][3] = PG17.replace('property_cost_method', 'password')
+        self.assertFalse(policy_rows_match(self.actual, self.expected, 170006))
+
+    def test_policy_flags_and_withcheck_rejected(self):
+        for index, value in ((1,'*'),(2,False),(4,'true')):
+            changed = copy.deepcopy(self.actual)
+            changed[self.index][index] = value
+            self.assertFalse(policy_rows_match(changed, self.expected, 170006))
+
+    def test_other_policy_changed_or_extra_policy_rejected(self):
+        for changed in (self.actual + [['extra','r',True,'true',None]], self.actual[:-1]):
+            self.assertFalse(policy_rows_match(changed, self.expected, 170006))
+        self.actual[0][3] = 'true'
+        self.assertFalse(policy_rows_match(self.actual, self.expected, 170006))
+
+    def test_inputs_not_mutated(self):
+        old = copy.deepcopy((self.actual,self.expected))
+        policy_rows_match(self.actual,self.expected,170006)
+        self.assertEqual((self.actual,self.expected),old)
+
+if __name__ == '__main__':
+    unittest.main()

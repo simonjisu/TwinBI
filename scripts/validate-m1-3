@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+from http.cookiejar import CookieJar
+from html.parser import HTMLParser
+import json
+import sys
+from urllib.error import HTTPError
+from local_validation import seed_beta
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+
+BASE = sys.argv[1].rstrip("/")
+MANIFEST = json.load(sys.stdin)
+DASHBOARD_ID = MANIFEST["superset"]["dashboard"]["id"]
+FILTER_ID = MANIFEST["superset"]["dashboard"]["native_filter_id"]
+
+
+class Client:
+    def __init__(self):
+        self.cookies = CookieJar()
+        self.opener = build_opener(HTTPCookieProcessor(self.cookies))
+        self.csrf = None
+
+    def delete_cookie(self, name):
+        for cookie in list(self.cookies):
+            if cookie.name == name:
+                self.cookies.clear(cookie.domain, cookie.path, cookie.name)
+
+    def request(self, method, path, body=None, headers=None, encode_json=True):
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode() if encode_json else body.encode()
+        request_headers = dict(headers or {})
+        if self.csrf and method not in {"GET", "HEAD", "OPTIONS"}:
+            request_headers["X-TwinBI-CSRF"] = self.csrf
+        if data is not None and encode_json:
+            request_headers["Content-Type"] = "application/json"
+        request = Request(
+            BASE + path,
+            data=data,
+            method=method,
+            headers=request_headers,
+        )
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                raw = response.read()
+                return response.status, response.headers, decode(raw)
+        except HTTPError as error:
+            return error.code, error.headers, decode(error.read())
+
+
+def decode(raw):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return raw.decode(errors="replace")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class CsrfParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.token = None
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "input" and values.get("id") == "csrf_token":
+            self.token = values.get("value")
+
+
+def expect(client, method, path, body, status, headers=None):
+    observed, response_headers, payload = client.request(
+        method, path, body, headers
+    )
+    require(
+        observed == status,
+        f"{method} {path}: expected {status}, got {observed}: {payload}",
+    )
+    return response_headers, payload
+
+
+def start(client, user="user_alpha", workspace="ws_alpha"):
+    if user == "user_beta":
+        seed_beta(client.opener)
+    _, session = expect(
+        client,
+        "GET",
+        "/api/session",
+        None,
+        200,
+    )
+    require(session["workspace_id"] == workspace, "local workspace mapping drifted")
+    client.csrf = session["csrf_token"]
+    return session
+
+
+def state_path(session):
+    return (
+        f"/api/workspaces/{session['workspace_id']}"
+        f"/sessions/{session['session_id']}"
+        f"/dashboards/{DASHBOARD_ID}/state"
+    )
+
+
+def mask(region):
+    return {
+        FILTER_ID: {
+            "id": FILTER_ID,
+            "extraFormData": {
+                "filters": [{"col": "region", "op": "IN", "val": region}]
+            },
+            "filterState": {"label": ", ".join(region), "value": region},
+            "ownState": {},
+        }
+    }
+
+
+def filter_body(region):
+    return {"value": json.dumps(mask(region), separators=(",", ":"))}
+
+
+def relay_headers(csrf, origin=BASE, forged_user=None):
+    headers = {
+        "Origin": origin,
+        "Referer": f"{BASE}/superset/dashboard/{DASHBOARD_ID}/",
+        "X-CSRFToken": csrf,
+    }
+    if forged_user:
+        headers["X-Proxy-Remote-User"] = forged_user
+    return headers
+
+
+def tab_event(target_id, origin=BASE):
+    event = {
+        "source": "dashboard",
+        "source_id": DASHBOARD_ID,
+        "dashboard_id": DASHBOARD_ID,
+        "event_name": "select_dashboard_tab",
+        "target_id": target_id,
+    }
+    boundary = "----TwinBIM13Boundary"
+    payload = json.dumps([event], separators=(",", ":"))
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="events"\r\n\r\n'
+        f"{payload}\r\n"
+        f"--{boundary}--\r\n"
+    )
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Origin": origin,
+        "Referer": f"{BASE}/superset/dashboard/{DASHBOARD_ID}/",
+    }
+    return body, headers
+
+
+alpha = Client()
+session = start(alpha)
+require(session["dashboard"]["superset_dashboard_id"] == DASHBOARD_ID, "dashboard binding drifted")
+path = state_path(session)
+_, initial = expect(alpha, "GET", path, None, 200)
+require(initial["revision"] == 0 and initial["superset_filter_state_key"] is None, "initial state drifted")
+
+status, _, page = alpha.request("GET", f"/superset/dashboard/{DASHBOARD_ID}/")
+require(
+    status == 200
+    and isinstance(page, str)
+    and "Mini ERP v1" in page
+    and "twinbi-local-alpha@localhost.invalid" in page,
+    "standalone Superset login failed",
+)
+parser = CsrfParser()
+parser.feed(page)
+csrf = parser.token
+require(isinstance(csrf, str) and csrf, "Superset CSRF token missing")
+
+create_path = f"/api/v1/dashboard/{DASHBOARD_ID}/filter_state?tab_id=1"
+_, created = expect(
+    alpha,
+    "POST",
+    create_path,
+    filter_body(["Seoul"]),
+    201,
+    relay_headers(csrf),
+)
+key = created.get("key") if isinstance(created, dict) else None
+if key is None and isinstance(created, dict):
+    result = created.get("result")
+    key = result.get("key") if isinstance(result, dict) else result
+require(isinstance(key, str) and key, "Superset filter-state key missing")
+
+_, state = expect(alpha, "GET", path, None, 200)
+require(
+    state["revision"] == 1
+    and state["active_tabs"] == ["TAB-region"]
+    and state["filters"][0]["values"] == ["Seoul"]
+    and state["superset_filter_state_key"] == key,
+    "standalone filter was not relayed",
+)
+
+update_path = f"/api/v1/dashboard/{DASHBOARD_ID}/filter_state/{key}"
+expect(
+    alpha,
+    "PUT",
+    update_path + "?tab_id=1",
+    filter_body(["Seoul"]),
+    200,
+    relay_headers(csrf, forged_user="user_beta"),
+)
+_, unchanged = expect(alpha, "GET", path, None, 200)
+require(unchanged["revision"] == 1, "identical relay retry advanced revision")
+
+body, headers = tab_event("TAB-category")
+status, _, _ = alpha.request(
+    "POST",
+    "/superset/log/?explode=events",
+    body,
+    headers,
+    encode_json=False,
+)
+require(status == 200, f"Superset tab log failed: {status}")
+_, state = expect(alpha, "GET", path, None, 200)
+require(state["revision"] == 2 and state["active_tabs"] == ["TAB-category"], "standalone tab was not relayed")
+
+status, _, _ = alpha.request(
+    "POST",
+    "/superset/log/?explode=events",
+    body,
+    headers,
+    encode_json=False,
+)
+require(status == 200, f"Superset tab retry failed: {status}")
+_, unchanged = expect(alpha, "GET", path, None, 200)
+require(unchanged["revision"] == 2, "identical tab retry advanced revision")
+
+status, _, _ = alpha.request(
+    "PUT",
+    update_path + "?tab_id=1",
+    filter_body(["Busan"]),
+    relay_headers("invalid"),
+)
+require(status >= 400, "Superset accepted an invalid CSRF token")
+_, after_failure = expect(alpha, "GET", path, None, 200)
+require(after_failure == state, "failed upstream request changed canonical state")
+
+expect(
+    alpha,
+    "PUT",
+    update_path + "?tab_id=1",
+    filter_body(["Busan"]),
+    200,
+    relay_headers(csrf),
+)
+_, recovered = expect(alpha, "GET", path, None, 200)
+require(
+    recovered["revision"] == 3
+    and recovered["active_tabs"] == ["TAB-category"]
+    and recovered["filters"][0]["values"] == ["Busan"],
+    "relay did not recover after an upstream rejection",
+)
+
+body, headers = tab_event("TAB-region")
+status, _, _ = alpha.request(
+    "POST",
+    "/superset/log/?explode=events",
+    body,
+    headers,
+    encode_json=False,
+)
+require(status == 200, f"Superset tab recovery failed: {status}")
+_, recovered = expect(alpha, "GET", path, None, 200)
+require(
+    recovered["revision"] == 4
+    and recovered["active_tabs"] == ["TAB-region"],
+    "tab relay did not recover",
+)
+
+status, _, _ = alpha.request(
+    "PUT",
+    update_path + "?tab_id=1",
+    filter_body(["Busan"]),
+    relay_headers(csrf, origin="http://attacker.invalid"),
+)
+require(status == 403, "relay accepted a forged origin")
+_, after_origin = expect(alpha, "GET", path, None, 200)
+require(after_origin == recovered, "forged origin changed canonical state")
+
+alpha.delete_cookie("session")
+status, _, _ = alpha.request(
+    "PUT",
+    update_path + "?tab_id=1",
+    filter_body(["Incheon"]),
+    relay_headers(csrf),
+)
+require(status >= 400, "expired Superset session reused its CSRF token")
+_, after_expiry = expect(alpha, "GET", path, None, 200)
+require(after_expiry == recovered, "expired Superset session changed state")
+
+status, _, page = alpha.request("GET", f"/superset/dashboard/{DASHBOARD_ID}/")
+parser = CsrfParser()
+parser.feed(page if isinstance(page, str) else "")
+new_csrf = parser.token
+require(status == 200 and new_csrf and new_csrf != csrf, "Superset session did not recover")
+expect(
+    alpha,
+    "PUT",
+    update_path + "?tab_id=1",
+    filter_body(["Incheon"]),
+    200,
+    relay_headers(new_csrf),
+)
+_, recovered = expect(alpha, "GET", path, None, 200)
+require(
+    recovered["revision"] == 5
+    and recovered["filters"][0]["values"] == ["Incheon"],
+    "relay did not recover after Superset session renewal",
+)
+
+anonymous = Client()
+status, _, _ = anonymous.request(
+    "POST", create_path, filter_body(["Seoul"]), relay_headers(csrf)
+)
+require(status == 401, "relay accepted a request without a TwinBI session")
+
+second = Client()
+second_session = start(second)
+require(second_session["session_id"] != session["session_id"], "browser sessions were reused")
+_, second_state = expect(second, "GET", state_path(second_session), None, 200)
+require(second_state["revision"] == 0 and second_state["filters"] == [], "session state leaked")
+
+beta = Client()
+beta_session = start(beta, "user_beta", "ws_beta")
+require(beta_session["dashboard"] is None, "negative workspace unexpectedly owns a dashboard")
+status, _, _ = beta.request("GET", f"/api/v1/dashboard/{DASHBOARD_ID}")
+require(status in {401, 403, 404}, "unassigned Superset user opened the dashboard")
+
+print("M1.3 standalone relay V3/V4/V7/V8a/V13/V14 validation passed")

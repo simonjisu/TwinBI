@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Offline exact operator profile checks; no real DNS, connections or credentials."""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'runtime/api'))
+from source_policy import SourceRejected, source_target
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.directory.chmod(0o700)
+        self.ca = self.directory/'ca.pem'
+        self.ca.write_bytes(b'OFFLINE_SYNTHETIC_CA_IDENTITY')
+        self.ca.chmod(0o644)
+        self.entry = {'host':'127.0.0.1','port':65379,'networks':['127.0.0.1/32'],
+                      'ca_file':'ca.pem','profile':'local-snapshot-v1',
+                      'ca_sha256':hashlib.sha256(self.ca.read_bytes()).hexdigest()}
+        self.policy = self.directory/'endpoints.json'
+        self.write([self.entry])
+        self.env = patch.dict(os.environ,{'TWINBI_SOURCE_POLICY_DIR':str(self.directory),
+                                         'TWINBI_SOURCE_PROFILE':'local-snapshot-v1'})
+        self.env.start();self.addCleanup(self.env.stop)
+        self.dns = patch('socket.getaddrinfo',return_value=[(socket.AF_INET,socket.SOCK_STREAM,6,'',('127.0.0.1',65379))])
+        self.lookup=self.dns.start();self.addCleanup(self.dns.stop)
+
+    def write(self, entries):
+        self.policy.write_text(json.dumps(entries));self.policy.chmod(0o600)
+
+    def reject(self,reason,**changes):
+        args={'host':'127.0.0.1','port':65379,'sslmode':'verify-full'};args.update(changes)
+        with self.assertRaises(SourceRejected) as caught:source_target(**args)
+        self.assertEqual(caught.exception.reason,reason)
+
+    def test_exact_private_profile(self):
+        target,digest=source_target('127.0.0.1',65379,'verify-full')
+        self.assertEqual(target,{'hostaddr':'127.0.0.1','sslmode':'verify-full','sslrootcert':str(self.ca)})
+        self.assertEqual(digest,self.entry['ca_sha256'])
+
+    def test_default_reserved_rejection_unchanged(self):
+        os.environ.pop('TWINBI_SOURCE_PROFILE')
+        self.reject('source_policy_invalid')
+        self.write([{k:v for k,v in self.entry.items() if k not in ('profile','ca_sha256')}])
+        self.reject('reserved_address')
+
+    def test_exact_endpoint_and_tls_required(self):
+        self.reject('host_not_allowed',host='localhost')
+        self.reject('host_not_allowed',port=65380)
+        for mode in ('disable','require'):self.reject('tls_verify_full_required',sslmode=mode)
+
+    def test_bad_profile_shape_or_scope(self):
+        for delta in ({'profile':'other'},{'port':65380},{'host':'::1'},
+                      {'networks':['0.0.0.0/0']},{'networks':['127.0.0.0/8']},
+                      {'ca_sha256':'0'*64},{'verified':True}):
+            self.write([{**self.entry,**delta}]);self.reject('source_policy_invalid')
+        self.write([self.entry,self.entry]);self.reject('source_policy_invalid')
+
+    def test_changed_ca_and_missing_policy_revoke(self):
+        self.ca.write_bytes(b'CHANGED_SYNTHETIC_CA')
+        self.reject('source_policy_invalid')
+        self.write([]);self.reject('source_policy_invalid')
+
+    def test_local_profile_cannot_fall_back_to_legacy_policy(self):
+        self.write([{'host':'unrelated.test','port':5433,'networks':['10.7.8.0/24'],'ca_file':'ca.pem'}])
+        self.lookup.return_value=[(socket.AF_INET,socket.SOCK_STREAM,6,'',('10.7.8.9',5433))]
+        self.reject('source_policy_invalid',host='unrelated.test',port=5433)
+
+    def test_local_profile_cannot_use_existing_fixture_exception(self):
+        for host in ('fixture-db','managed-db','odoo-db','odoo-cost-db'):
+            self.reject('host_not_allowed',host=host,port=5432,sslmode='disable')
+
+    def test_local_profile_cannot_mix_native_and_legacy_entries(self):
+        self.write([self.entry,{'host':'unrelated.test','port':5433,'networks':['10.7.8.0/24'],'ca_file':'ca.pem'}])
+        self.reject('source_policy_invalid')
+
+    def test_private_permissions_and_symlinks(self):
+        self.directory.chmod(0o755);self.reject('source_policy_invalid')
+        self.directory.chmod(0o700)
+        self.policy.chmod(0o644);self.reject('source_policy_invalid')
+        self.policy.chmod(0o600)
+        saved=self.directory/'saved.json';self.policy.rename(saved);self.policy.symlink_to(saved)
+        self.reject('source_policy_invalid');self.policy.unlink();saved.rename(self.policy)
+        other=self.directory/'other.pem';self.ca.rename(other);self.ca.symlink_to(other)
+        self.reject('source_policy_invalid')
+
+    def test_dns_race_and_reserved_mixed_answers_rejected(self):
+        for addresses in (['127.0.0.2'],['127.0.0.1','169.254.169.254'],['10.0.0.4'],['::1']):
+            self.lookup.return_value=[(socket.AF_INET,socket.SOCK_STREAM,6,'',(x,65379)) for x in addresses]
+            self.reject('address_not_allowed')
+
+    def test_bi_callback_requires_exact_native_endpoint_only_in_profile(self):
+        import ast
+        tree=ast.parse((ROOT/'runtime/superset_config.py').read_text())
+        function=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='bi_session_endpoint')
+        namespace={'os':os,'SourceRejected':SourceRejected}
+        exec(compile(ast.Module(body=[function],type_ignores=[]),'<actual-bi-endpoint-helper>','exec'),namespace)
+        endpoint=namespace['bi_session_endpoint']
+        os.environ['TWINBI_API_INTERNAL_URL']='http://127.0.0.1:65220'
+        self.assertEqual(endpoint(),'http://127.0.0.1:65220/internal/bi-session')
+        for bad in ('http://evil.test:65220','http://127.0.0.1:65221','http://127.0.0.1:65220/path',''):
+            os.environ['TWINBI_API_INTERNAL_URL']=bad
+            with self.assertRaises(SourceRejected):endpoint()
+        os.environ.pop('TWINBI_SOURCE_PROFILE')
+        self.assertEqual(endpoint(),'http://api:8000/internal/bi-session')
+
+    def test_mcp_profile_environment_is_explicitly_forwarded(self):
+        import ast
+        tree=ast.parse((ROOT/'runtime/api/mcp_functions.py').read_text())
+        assignment=next(n for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='CHILD_ENV' for t in n.targets))
+        self.assertIn('TWINBI_SOURCE_PROFILE',ast.literal_eval(assignment.value))
+
+if __name__=='__main__':unittest.main()

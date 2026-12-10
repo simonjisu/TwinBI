@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly FIXTURE_VERSION="mini_erp_v1"
+readonly POSTGRES_IMAGE="postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
+readonly EXPECTED_SCHEMA_HASH="sha256:e66112a3f0b47952d7471f4f5dbec3ba246987302ea7748ae737a99a7e9d7269"
+readonly EXPECTED_CONTENT_HASH="sha256:883bf5516ef17f47e3066a68bc679d5a1d6e4f5992d10991fb950131987762c2"
+readonly EXPECTED_ROW_COUNT="12"
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FIXTURE_SQL="${ROOT_DIR}/validation/${FIXTURE_VERSION}/fixture.sql"
+REFERENCE_SQL="${ROOT_DIR}/validation/${FIXTURE_VERSION}/reference.sql"
+EXPECTED_JSON="${ROOT_DIR}/validation/${FIXTURE_VERSION}/expected.json"
+TEMP_DIR="$(mktemp -d)"
+CID_FILE="${TEMP_DIR}/container.cid"
+CONTAINER_ID=""
+
+cleanup() {
+    local container_id="${CONTAINER_ID}"
+    if [[ -z "${container_id}" && -s "${CID_FILE}" ]]; then
+        IFS= read -r container_id < "${CID_FILE}" || true
+    fi
+    if [[ -n "${container_id}" ]]; then
+        docker rm --force "${container_id}" >/dev/null 2>&1 || true
+    fi
+    rm -rf -- "${TEMP_DIR}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "ERROR: docker is required" >&2
+    exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+    echo "ERROR: Docker daemon is unavailable; start it and rerun ./scripts/validate-mini-erp-v1" >&2
+    exit 1
+fi
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        echo "ERROR: sha256sum or shasum is required" >&2
+        return 1
+    fi
+}
+
+docker run --rm --detach \
+    --cidfile "${CID_FILE}" \
+    --network none \
+    --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=256m \
+    --env POSTGRES_DB="${FIXTURE_VERSION}" \
+    --env POSTGRES_HOST_AUTH_METHOD=trust \
+    --env POSTGRES_INITDB_ARGS="--encoding=UTF8 --locale=C" \
+    "${POSTGRES_IMAGE}" >/dev/null
+CONTAINER_ID="$(< "${CID_FILE}")"
+
+ready="false"
+for _ in {1..30}; do
+    if docker exec "${CONTAINER_ID}" pg_isready --username postgres --dbname "${FIXTURE_VERSION}" >/dev/null 2>&1; then
+        ready="true"
+        break
+    fi
+    sleep 1
+done
+if [[ "${ready}" != "true" ]]; then
+    echo "ERROR: PostgreSQL did not become ready" >&2
+    docker logs "${CONTAINER_ID}" >&2
+    exit 1
+fi
+
+psql_query() {
+    docker exec --interactive "${CONTAINER_ID}" \
+        psql --no-psqlrc --quiet --no-align --tuples-only \
+        --set ON_ERROR_STOP=1 --username postgres --dbname "${FIXTURE_VERSION}" "$@"
+}
+
+psql_query < "${FIXTURE_SQL}"
+
+psql_query > "${TEMP_DIR}/schema.txt" <<'SQL'
+WITH target AS (
+    SELECT class.oid, namespace.nspname, class.relname, class.relkind
+    FROM pg_catalog.pg_class AS class
+    JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = class.relnamespace
+    WHERE namespace.nspname = 'public' AND class.relname = 'sales_facts'
+), schema_lines AS (
+    SELECT
+        0 AS sort_key,
+        concat_ws('|', 'table', nspname, relname, CASE relkind WHEN 'r' THEN 'ordinary' ELSE relkind::text END) AS line
+    FROM target
+    UNION ALL
+    SELECT
+        attribute.attnum AS sort_key,
+        concat_ws(
+            '|',
+            'column',
+            attribute.attnum::text,
+            attribute.attname,
+            pg_catalog.format_type(attribute.atttypid, attribute.atttypmod),
+            CASE WHEN attribute.attnotnull THEN 'not null' ELSE 'nullable' END,
+            CASE WHEN EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_index AS primary_index
+                WHERE primary_index.indrelid = target.oid
+                  AND primary_index.indisprimary
+                  AND attribute.attnum = ANY(primary_index.indkey)
+            ) THEN 'primary key' ELSE 'none' END
+        ) AS line
+    FROM target
+    JOIN pg_catalog.pg_attribute AS attribute ON attribute.attrelid = target.oid
+    WHERE attribute.attnum > 0 AND NOT attribute.attisdropped
+)
+SELECT line FROM schema_lines ORDER BY sort_key;
+SQL
+
+psql_query > "${TEMP_DIR}/content.ndjson" <<'SQL'
+SELECT row_to_json(canonical_row)::text
+FROM (
+    SELECT
+        category,
+        company,
+        to_char(cost, 'FM9999999990.00') AS cost,
+        currency,
+        product,
+        quantity,
+        region,
+        to_char(revenue, 'FM9999999990.00') AS revenue,
+        to_char(sale_date, 'YYYY-MM-DD') AS sale_date,
+        sale_id
+    FROM public.sales_facts
+) AS canonical_row
+ORDER BY sale_id;
+SQL
+
+schema_hash="sha256:$(sha256_file "${TEMP_DIR}/schema.txt")"
+content_hash="sha256:$(sha256_file "${TEMP_DIR}/content.ndjson")"
+row_count="$(psql_query --command 'SELECT count(*) FROM public.sales_facts;')"
+observed_json="$(psql_query < "${REFERENCE_SQL}")"
+expected_json="$(tr -d '\n' < "${EXPECTED_JSON}")"
+oracle_match="$(psql_query \
+    --set "expected_json=${expected_json}" \
+    --set "observed_json=${observed_json}" <<'SQL'
+SELECT CASE
+    WHEN :'expected_json'::jsonb = :'observed_json'::jsonb THEN 'true'
+    ELSE 'false'
+END;
+SQL
+)"
+
+echo "Fixture version: ${FIXTURE_VERSION}"
+echo "Image: ${POSTGRES_IMAGE}"
+echo "Schema hash: ${schema_hash}"
+echo "Content hash: ${content_hash}"
+echo "Row count: ${row_count}"
+echo "Expected aggregate:"
+sed -n '1,200p' "${EXPECTED_JSON}"
+echo "Observed aggregate:"
+echo "${observed_json}"
+
+failed="false"
+if [[ "${schema_hash}" != "${EXPECTED_SCHEMA_HASH}" ]]; then
+    echo "ERROR: expected schema hash ${EXPECTED_SCHEMA_HASH}, observed ${schema_hash}" >&2
+    failed="true"
+fi
+if [[ "${content_hash}" != "${EXPECTED_CONTENT_HASH}" ]]; then
+    echo "ERROR: expected content hash ${EXPECTED_CONTENT_HASH}, observed ${content_hash}" >&2
+    failed="true"
+fi
+if [[ "${row_count}" != "${EXPECTED_ROW_COUNT}" ]]; then
+    echo "ERROR: expected row count ${EXPECTED_ROW_COUNT}, observed ${row_count}" >&2
+    failed="true"
+fi
+if [[ "${oracle_match}" != "true" ]]; then
+    echo "ERROR: observed aggregate does not match expected aggregate" >&2
+    failed="true"
+fi
+if [[ "${failed}" == "true" ]]; then
+    echo "Result: FAIL"
+    exit 1
+fi
+
+echo "Result: PASS"

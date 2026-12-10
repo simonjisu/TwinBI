@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+from http.cookiejar import CookieJar
+from html.parser import HTMLParser
+import json
+import sys
+import time
+from urllib.error import HTTPError
+from local_validation import seed_beta
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+
+BASE = sys.argv[1].rstrip("/")
+MANIFEST = json.load(sys.stdin)
+DASHBOARD_ID = MANIFEST["superset"]["dashboard"]["id"]
+FILTER_ID = MANIFEST["superset"]["dashboard"]["native_filter_id"]
+
+
+class Client:
+    def __init__(self):
+        self.cookies = CookieJar()
+        self.opener = build_opener(HTTPCookieProcessor(self.cookies))
+        self.csrf = None
+
+    def request(self, method, path, body=None, headers=None, encode_json=True):
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode() if encode_json else body.encode()
+        request_headers = dict(headers or {})
+        if self.csrf and method not in {"GET", "HEAD", "OPTIONS"}:
+            request_headers["X-TwinBI-CSRF"] = self.csrf
+        if data is not None and encode_json:
+            request_headers["Content-Type"] = "application/json"
+        request = Request(
+            BASE + path,
+            data=data,
+            headers=request_headers,
+            method=method,
+        )
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                raw = response.read()
+                return response.status, decode(raw)
+        except HTTPError as error:
+            return error.code, decode(error.read())
+
+    def stream(self, path):
+        request = Request(BASE + path, headers={"Accept": "text/event-stream"})
+        return self.opener.open(request, timeout=20)
+
+
+class CsrfParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.token = None
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "input" and values.get("id") == "csrf_token":
+            self.token = values.get("value")
+
+
+def decode(raw):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return raw.decode(errors="replace")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def expect(client, method, path, body, status, headers=None, encode_json=True):
+    observed, payload = client.request(method, path, body, headers, encode_json)
+    require(
+        observed == status,
+        f"{method} {path}: expected {status}, got {observed}: {payload}",
+    )
+    return payload
+
+
+def start(client, user="user_alpha", workspace="ws_alpha"):
+    if user == "user_beta":
+        seed_beta(client.opener)
+    session = expect(
+        client,
+        "GET",
+        "/api/session",
+        None,
+        200,
+    )
+    require(session["workspace_id"] == workspace, "local workspace mapping drifted")
+    client.csrf = session["csrf_token"]
+    return session
+
+
+def base_path(session):
+    return (
+        f"/api/workspaces/{session['workspace_id']}"
+        f"/sessions/{session['session_id']}"
+        f"/dashboards/{DASHBOARD_ID}"
+    )
+
+
+def filter_body(region):
+    mask = {
+        FILTER_ID: {
+            "id": FILTER_ID,
+            "extraFormData": {
+                "filters": [{"col": "region", "op": "IN", "val": [region]}]
+            },
+            "filterState": {"label": region, "value": [region]},
+            "ownState": {},
+        }
+    }
+    return {"value": json.dumps(mask, separators=(",", ":"))}
+
+
+def relay_headers(csrf):
+    return {
+        "Origin": BASE,
+        "Referer": f"{BASE}/superset/dashboard/{DASHBOARD_ID}/",
+        "X-CSRFToken": csrf,
+    }
+
+
+def tab_event(target_id):
+    event = {
+        "source": "dashboard",
+        "source_id": DASHBOARD_ID,
+        "dashboard_id": DASHBOARD_ID,
+        "event_name": "select_dashboard_tab",
+        "target_id": target_id,
+    }
+    boundary = "----TwinBIM15Boundary"
+    payload = json.dumps([event], separators=(",", ":"))
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="events"\r\n\r\n'
+        f"{payload}\r\n"
+        f"--{boundary}--\r\n"
+    )
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Origin": BASE,
+        "Referer": f"{BASE}/superset/dashboard/{DASHBOARD_ID}/",
+    }
+    return body, headers
+
+
+def next_state(stream):
+    fields = {}
+    while True:
+        raw = stream.readline()
+        require(raw, "state stream ended")
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if fields.get("event") == "state" and "data" in fields:
+                return json.loads(fields["data"])
+            fields = {}
+            continue
+        if line.startswith(":"):
+            continue
+        name, separator, value = line.partition(":")
+        if separator:
+            fields[name] = value.lstrip()
+
+
+alpha = Client()
+session = start(alpha)
+path = base_path(session)
+
+status, page = alpha.request("GET", f"/superset/dashboard/{DASHBOARD_ID}/")
+parser = CsrfParser()
+parser.feed(page if isinstance(page, str) else "")
+csrf = parser.token
+require(status == 200 and csrf, "standalone BI login or CSRF bootstrap failed")
+
+with alpha.stream(path + "/state/events") as stream:
+    require(stream.status == 200, "state stream did not open")
+    require(
+        stream.headers.get_content_type() == "text/event-stream"
+        and "no-cache" in stream.headers.get("Cache-Control", ""),
+        "state stream headers drifted",
+    )
+    initial = next_state(stream)
+    require(
+        initial["source"] == "snapshot"
+        and initial["state"]["revision"] == 0,
+        "initial stream snapshot drifted",
+    )
+
+    create_path = f"/api/v1/dashboard/{DASHBOARD_ID}/filter_state?tab_id=1"
+    started = time.monotonic()
+    created = expect(
+        alpha,
+        "POST",
+        create_path,
+        filter_body("Seoul"),
+        201,
+        relay_headers(csrf),
+    )
+    key = created.get("key") if isinstance(created, dict) else None
+    if key is None and isinstance(created, dict):
+        result = created.get("result")
+        key = result.get("key") if isinstance(result, dict) else result
+    require(isinstance(key, str) and key, "Superset filter-state key missing")
+    filtered = next_state(stream)
+    require(time.monotonic() - started < 3, "filter event was not real-time")
+    require(
+        filtered["source"] == "filter"
+        and filtered["state"]["revision"] == 1
+        and filtered["state"]["active_tabs"] == ["TAB-region"]
+        and filtered["state"]["filters"][0]["values"] == ["Seoul"],
+        "filter action was not detected by the backend",
+    )
+
+    update_path = f"/api/v1/dashboard/{DASHBOARD_ID}/filter_state/{key}?tab_id=1"
+    expect(
+        alpha,
+        "PUT",
+        update_path,
+        filter_body("Seoul"),
+        200,
+        relay_headers(csrf),
+    )
+
+    body, headers = tab_event("TAB-category")
+    started = time.monotonic()
+    expect(
+        alpha,
+        "POST",
+        "/superset/log/?explode=events",
+        body,
+        200,
+        headers,
+        encode_json=False,
+    )
+    tabbed = next_state(stream)
+    require(time.monotonic() - started < 3, "tab event was not real-time")
+    require(
+        tabbed["source"] == "tab"
+        and tabbed["state"]["revision"] == 2
+        and tabbed["state"]["active_tabs"] == ["TAB-category"]
+        and tabbed["state"]["filters"][0]["values"] == ["Seoul"],
+        "tab action was not detected or identical filter retry emitted a change",
+    )
+
+second = Client()
+second_session = start(second)
+with second.stream(base_path(second_session) + "/state/events") as second_stream:
+    second_state = next_state(second_stream)
+require(
+    second_state["source"] == "snapshot"
+    and second_state["state"]["revision"] == 0
+    and second_state["state"]["filters"] == [],
+    "state stream leaked across sessions",
+)
+
+status, _ = alpha.request("GET", base_path(second_session) + "/state/events")
+require(status == 404, "cross-session stream was readable")
+
+beta = Client()
+beta_session = start(beta, "user_beta", "ws_beta")
+require(beta_session["dashboard"] is None, "negative workspace gained a dashboard")
+beta_path = (
+    f"/api/workspaces/ws_beta/sessions/{beta_session['session_id']}"
+    f"/dashboards/{DASHBOARD_ID}/state/events"
+)
+status, _ = beta.request("GET", beta_path)
+require(status == 404, "unassigned workspace opened a state stream")
+
+print("M1.5 realtime BI state V3/V4/V6/V7/V8a/V14 validation passed")

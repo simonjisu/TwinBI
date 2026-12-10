@@ -156,6 +156,11 @@ class SupersetClient:
             "database update",
         )
 
+    def get_database(self, database_id):
+        return self._request(
+            "GET", f"/api/v1/database/{database_id}/connection", None, {200}, "database connection",
+        ).get("result", {})
+
     def delete_database(self, database_id):
         return self._request(
             "DELETE",
@@ -204,6 +209,17 @@ class SupersetClient:
             "dataset get",
         )
         return payload.get("result", {})
+
+    def datasets_for_table(self, table):
+        escaped = table.replace("!", "!!").replace("'", "!'")
+        query = quote(f"(filters:!((col:table_name,opr:eq,value:'{escaped}')),page:0,page_size:2)", safe="")
+        payload = self._request(
+            "GET", f"/api/v1/dataset/?q={query}", None, {200}, "dataset lookup",
+        )
+        result = payload.get("result")
+        if not isinstance(result, list):
+            raise SupersetError("dataset lookup", 502, "result list missing")
+        return result
 
     def delete_dataset(self, dataset_id):
         return self._request(

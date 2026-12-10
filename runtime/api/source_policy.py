@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 
 
 class SourceRejected(RuntimeError):
@@ -39,19 +40,35 @@ def unique_object(pairs):
 
 
 def endpoint_policy(host, port):
+    local_profile = os.environ.get("TWINBI_SOURCE_PROFILE") == "local-snapshot-v1"
     if host in FIXTURE_HOSTS and port == 5432:
+        if local_profile:
+            raise SourceRejected("host_not_allowed")
         return None
     directory = Path(os.environ.get("TWINBI_SOURCE_POLICY_DIR", "/app/source-policy"))
     try:
+        if local_profile:
+            policy_file = directory / "endpoints.json"
+            if (directory.is_symlink() or directory.stat().st_uid != os.getuid()
+                or stat.S_IMODE(directory.stat().st_mode) != 0o700
+                or policy_file.is_symlink() or not policy_file.is_file()
+                or policy_file.stat().st_uid != os.getuid()
+                or stat.S_IMODE(policy_file.stat().st_mode) != 0o600
+                or policy_file.stat().st_nlink != 1):
+                raise ValueError
         raw = bounded_read(directory / "endpoints.json", 65536)
         entries = json.loads(raw, object_pairs_hook=unique_object)
         if not isinstance(entries, list) or len(entries) > 100:
             raise ValueError
+        if local_profile and (len(entries) != 1 or not isinstance(entries[0], dict)
+                              or entries[0].get("profile") != "local-snapshot-v1"):
+            raise ValueError
         approved = {}
         for entry in entries:
-            if not isinstance(entry, dict) or set(entry) != {
-                "host", "port", "networks", "ca_file",
-            }:
+            base_fields = {"host", "port", "networks", "ca_file"}
+            snapshot = isinstance(entry, dict) and entry.get("profile") == "local-snapshot-v1"
+            fields = base_fields | {"profile", "ca_sha256"} if snapshot else base_fields
+            if not isinstance(entry, dict) or set(entry) != fields:
                 raise ValueError
             name, number = entry["host"], entry["port"]
             if (
@@ -67,6 +84,11 @@ def endpoint_policy(host, port):
             ):
                 raise ValueError
             networks = entry["networks"]
+            if snapshot and (not local_profile or len(entries) != 1
+                or name != "127.0.0.1" or number != 65379 or networks != ["127.0.0.1/32"]
+                or not isinstance(entry["ca_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", entry["ca_sha256"])):
+                raise ValueError
             if not isinstance(networks, list) or not 1 <= len(networks) <= 32:
                 raise ValueError
             if any(not isinstance(value, str) or "/" not in value for value in networks):
@@ -82,9 +104,15 @@ def endpoint_policy(host, port):
             if ca.is_symlink() or not ca.is_file():
                 raise ValueError
             certificate = bounded_read(ca, 1048576)
+            certificate_hash = hashlib.sha256(certificate).hexdigest()
+            if snapshot and (ca.stat().st_uid != os.getuid() or ca.stat().st_nlink != 1
+                or ca.stat().st_mode & 0o022 or certificate_hash != entry["ca_sha256"]):
+                raise ValueError
             approved[(name, number)] = (
-                networks, str(ca), hashlib.sha256(certificate).hexdigest(),
+                networks, str(ca), certificate_hash,
             )
+            if snapshot:
+                approved[(name, number)] += ("local-snapshot-v1",)
     except (OSError, ValueError, TypeError, KeyError):
         raise SourceRejected("source_policy_invalid") from None
     if (host, port) not in approved:
@@ -105,9 +133,12 @@ def source_target(host, port, sslmode):
         raise SourceRejected("host_unresolved") from None
     if not addresses:
         raise SourceRejected("host_unresolved")
+    local_snapshot = policy is not None and len(policy) == 4
+    if local_snapshot and addresses != ["127.0.0.1"]:
+        raise SourceRejected("address_not_allowed")
     for value in addresses:
         address = ipaddress.ip_address(value)
-        if (
+        if not local_snapshot and (
             address.is_loopback or address.is_link_local or address.is_multicast
             or address.is_unspecified or address.is_reserved
             or getattr(address, "ipv4_mapped", None)

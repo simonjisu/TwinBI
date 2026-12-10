@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Rebuild an isolated PostgreSQL fixture twice and check its independent oracle."""
+import hashlib
+import json
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+if len(sys.argv) != 1:
+    raise SystemExit("Usage: ./scripts/validate-cost-workflows-v1 (no database URL or arguments)")
+
+root = Path(__file__).resolve().parent.parent / "validation/cost_workflows_v1"
+manifest = json.loads((root / "manifest.json").read_text())
+container = "twinbi-w0-" + secrets.token_hex(8)
+
+
+def run(*args, input=None, timeout=60, check=True):
+    return subprocess.run(args, input=input, text=True, capture_output=True, timeout=timeout, check=check)
+
+
+def sql(database, query):
+    return run(
+        "docker", "exec", "-i", container, "psql", "-X", "-qAt",
+        "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, input=query,
+    ).stdout
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+schema_query = """
+SELECT json_build_array('column',table_name,ordinal_position,column_name,data_type,
+ numeric_precision,numeric_scale,is_nullable,column_default)::text
+FROM information_schema.columns WHERE table_schema='public'
+ORDER BY table_name,ordinal_position;
+SELECT json_build_array('constraint',rel.relname,con.conname,pg_get_constraintdef(con.oid))::text
+FROM pg_constraint con JOIN pg_class rel ON rel.oid=con.conrelid
+JOIN pg_namespace n ON n.oid=rel.relnamespace WHERE n.nspname='public'
+ORDER BY rel.relname,con.conname;
+"""
+
+try:
+    run("docker", "run", "--rm", "--detach", "--name", container,
+        "--network", "none", "--memory", "512m", "--cpus", "1", "--pids-limit", "128",
+        "--tmpfs", "/var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=256m",
+        "--env", "POSTGRES_HOST_AUTH_METHOD=trust",
+        "--env", "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C", manifest["postgres_image"])
+    for attempt in range(30):
+        if run("docker", "exec", container, "pg_isready", "-U", "postgres", check=False).returncode == 0:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("isolated PostgreSQL startup timed out")
+    snapshots = []
+    with tempfile.TemporaryDirectory(prefix="twinbi-w0-") as scratch:
+        scratch = Path(scratch)
+        for database in ("w0_first", "w0_repeat"):
+            sql("postgres", f"CREATE DATABASE {database};")
+            sql(database, (root / "fixture.sql").read_text())
+            schema = sql(database, schema_query)
+            raw_tables = {}
+            for table, ordering in manifest["table_order"].items():
+                query = f"SELECT coalesce(json_agg(r), '[]'::json) FROM (SELECT * FROM {table} ORDER BY {ordering}) r;"
+                raw_tables[table] = sql(database, query).strip()
+            # Retain PostgreSQL NUMERIC literals exactly; do not round via float.
+            canonical = "{" + ",".join(json.dumps(table) + ":" + rows for table, rows in raw_tables.items()) + "}\n"
+            hashes = {
+                "schema_sha256": digest(schema.encode()),
+                "content_sha256": digest(canonical.encode()),
+                "fixture_sha256": digest((root / "fixture.sql").read_bytes()),
+                "oracle_sha256": digest((root / "expected.json").read_bytes()),
+            }
+            # Parse source NUMERIC as Decimal in the evaluator, not float-rounded Python values.
+            data_path = scratch / "data.json"
+            data_path.write_text(canonical)
+            result = run(sys.executable, str(root / "reference.py"), str(data_path), str(root / "expected.json"))
+            row_counts = {table: len(json.loads(rows)) for table, rows in raw_tables.items()}
+            print(json.dumps({"database": database, **hashes, "row_counts": row_counts}, sort_keys=True), flush=True)
+            if hashes != manifest["hashes"] or row_counts != manifest["row_counts"]:
+                raise RuntimeError("fixture signature mismatch")
+            snapshots.append((hashes, result.stdout))
+        if snapshots[0] != snapshots[1]:
+            raise RuntimeError("repeated fixture/oracle result changed")
+        wrong = json.loads((root / "expected.json").read_text())
+        wrong["easy"]["gross_profit"] = "6401"
+        wrong_path = scratch / "wrong-expected.json"
+        wrong_path.write_text(json.dumps(wrong))
+        rejected = run(sys.executable, str(root / "reference.py"), str(data_path), str(wrong_path), check=False)
+        if rejected.returncode != 1 or "independent oracle mismatch" not in rejected.stderr:
+            raise RuntimeError("changed oracle did not fail with the expected mismatch")
+        print("Observed:", snapshots[0][1].strip())
+        print("Negative control: expected gross profit 6401, observed 6400; rejected exit 1")
+        print("Result: PASS (independent fixture contract, not product/model integration)")
+except subprocess.CalledProcessError as error:
+    print(error.stdout, error.stderr, file=sys.stderr)
+    raise SystemExit(1) from error
+finally:
+    run("docker", "rm", "--force", "--volumes", container, check=False)

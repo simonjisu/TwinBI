@@ -1,0 +1,46 @@
+{
+  "fixture_version": "odoo19_community_sales_v1",
+  "odoo": {
+    "edition": "Community",
+    "server_version": "19.0-20260817",
+    "package_version": "19.0.20260817",
+    "image": "odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd",
+    "docker_source_revision": "5930f757f9a968416ed835e59539197ada442956",
+    "install_roots": ["sale_management", "l10n_kr"],
+    "installed_modules": "installed-modules.txt",
+    "required_modules": {
+      "base": "19.0.1.3",
+      "account": "19.0.1.4",
+      "sale": "19.0.1.2",
+      "sale_management": "19.0.1.0",
+      "l10n_kr": "19.0.1.0"
+    },
+    "custom_addons": []
+  },
+  "scope": {
+    "approved_company_id": 1,
+    "approved_company": "TwinBI Korea",
+    "company_currency": "KRW",
+    "localization_module": "l10n_kr",
+    "states": ["posted"],
+    "move_types": ["out_invoice", "out_refund"],
+    "line_type": "product",
+    "tax_semantics": "tax lines are excluded from revenue",
+    "refund_semantics": "posted out_refund product balance reduces net revenue",
+    "foreign_currency": "catalog_only",
+    "other_companies": "deny"
+  },
+  "mapping": {
+    "id": "monthly_net_invoiced_revenue_v1",
+    "schema_sha256": "sha256:1728030bb0314a2895558dddc747850f71cfe7a32e36ab5926d880a4bee473a2",
+    "module_sha256": "sha256:578e498e32c6471677c6e922f4a6e7755e21ff5d4cfd766f9873c9a0a96665c7",
+    "content_sha256": "sha256:c7bc386b9c91eb5be9a3ffddcf45a7a6e926aca1edfd40c0c00d21bc6b70a0f3",
+    "column_policy": "column-policy.json",
+    "reference_query": "reference.sql",
+    "expected_aggregate": "expected.json"
+  },
+  "approval": {
+    "fixture": "Synthetic TwinBI validation data is approved for this mapping only.",
+    "production": "A data owner must approve the exact company extract or equivalent RLS before activation."
+  }
+}

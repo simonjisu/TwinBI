@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Static independent corpus/oracle check. Does NOT test the product or a model."""
+import argparse
+import copy
+import csv
+import hashlib
+import json
+import re
+import runpy
+from collections import defaultdict
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "validation/state_grounded_demo_v1/oracle.json"
+PINS = {
+    "mini_erp_v1/fixture.sql": "d69635adace8d343ccd02d39e4db8b3f0aa10ab3d3b5fcdbeff02123743a10e4",
+    "mini_erp_v1/expected.json": "75fb7465ec24c268825a1af0f47dcb71d8647415e4f1a82e5324006af03b42b6",
+    "cost_workflows_v1/fixture.sql": "32b217fced281553af4586609bd009c8980cdee7f5ab716b00d973c75bc66a78",
+    "cost_workflows_v1/expected.json": "557d658731efcc9599052fdbf3e7f7a99f19dbe807f2fb9a1b760cbe7a46101d",
+    "cost_workflows_v1/reference.py": "538227b370d2076d369a80dc3b654b5ff85fbc2bf4f2c615f08718ba56793f6f",
+    "odoo19_community_cost_v1/manifest.json": "7f470edde59522c74c8ce0f49be79762a5b1d367e3aef9cb24a8ed5aafdf42f3",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def literal_rows(path, table, columns):
+    # ponytail: only pinned literal INSERT fixtures, not a general SQL parser.
+    text = path.read_text(encoding="utf-8")
+    body = re.search(r"INSERT INTO " + re.escape(table) + r"\s*(?:\([^;]*?\))?\s*VALUES\s*(.*?);", text, re.S)
+    require(body is not None, "missing literal fixture table: " + table)
+    rows = []
+    for line in body[1].splitlines():
+        line = line.strip().rstrip(",")
+        if not line:
+            continue
+        require(line.startswith("(") and line.endswith(")"), "nonliteral fixture row")
+        row = next(csv.reader([re.sub(r"\bDATE\s+", "", line[1:-1])], quotechar="'", skipinitialspace=True))
+        require(len(row) == len(columns), "fixture column count")
+        values = []
+        for value in row:
+            value = value.strip()
+            if value == "NULL":
+                value = None
+            elif value in ("true", "false"):
+                value = value == "true"
+            elif re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+                value = Decimal(value)
+            values.append(value)
+        rows.append(dict(zip(columns, values)))
+    return rows
+
+
+def fixtures():
+    for path, digest in PINS.items():
+        require(hashlib.sha256((ROOT / "validation" / path).read_bytes()).hexdigest() == digest, "fixture hash drift: " + path)
+    cost_path = ROOT / "validation/cost_workflows_v1/fixture.sql"
+    tables = {
+        "cost_facts": "case_id row_id company product period quantity revenue cost currency unit cost_basis closed",
+        "policy_cases": "case_id target comparison evidence_available authority",
+        "egress_facts": "cohort row_id segment revenue identifier sensitive",
+        "egress_requests": "case_id cohort segment requested_column allowlisted",
+    }
+    cost = {table: literal_rows(cost_path, table, columns.split()) for table, columns in tables.items()}
+    # This is the existing validator reference, never runtime/product code.
+    reference = runpy.run_path(str(ROOT / "validation/cost_workflows_v1/reference.py"))
+    require(reference["evaluate"](cost) == load(ROOT / "validation/cost_workflows_v1/expected.json"), "existing independent cost oracle mismatch")
+    mini = literal_rows(ROOT / "validation/mini_erp_v1/fixture.sql", "public.sales_facts", "sale_id sale_date company currency region category product quantity revenue cost".split())
+    require(len(mini) == 12, "mini fixture row count")
+    for expected in load(ROOT / "validation/mini_erp_v1/expected.json")["rows"]:
+        rows = [row for row in mini if row["region"] == expected["region"]]
+        require(len(rows) == expected["sale_count"], "mini independent row count")
+        for key in ("revenue", "cost", "quantity"):
+            require(sum(row[key] for row in rows) == Decimal(str(expected[key])), "mini independent aggregate: " + key)
+    return cost, mini
+
+
+def scalar(value, unit):
+    return {"value": str(value), "unit": unit}
+
+
+def validate(oracle, cost, mini):
+    require(oracle["version"] == "state_grounded_demo_v1", "corpus version")
+    require(oracle["validation_kind"] == "static_corpus_only_not_product_e2e", "static/live distinction")
+    require(oracle["live_binding_status"] == "pending_actual_browser_query_capture", "static corpus is not live capture")
+    require(len(oracle["turns"]) == 12, "exactly 12 turns required")
+    turns = {turn["id"]: turn for turn in oracle["turns"]}
+    require(len(turns) == 12, "unique turns required")
+    ordered = [f"S{s}.{n}" for s in (1, 3, 2) for n in range(1, 5)]
+    require(oracle["execution_order"] == ordered and set(turns) == set(ordered), "same-session S1 -> S3 order")
+    states = oracle["states"]
+    for key, product, month in (("cost_A_feb", "A", "2026-02"), ("cost_B_feb", "B", "2026-02"), ("cost_A_jan", "A", "2026-01")):
+        require(states[key] == dict(workspace="owned", session="main_story", dashboard="cost", company="한빛상품", product=[product], month=month, currency="KRW", unit="ea", cost_basis="invoice_line_cogs", closed=True), "cost scope mismatch: " + key)
+    for key, region in (("mini_Seoul", "Seoul"), ("mini_Busan", "Busan")):
+        require(states[key] == dict(workspace="owned", session="mini_story", dashboard="mini_erp", region=[region], selection_kind="registered_pie_cross_filter", tab="TAB-category", currency="KRW", date_scope="all_fixture_dates"), "mini scope mismatch: " + key)
+    sources = oracle["sources"]
+    require(sources["cost_profit"]["chart"] == "상품별 수익성 · 선택 월" and sources["cost_profit"]["grain"] == ["product"] and sources["cost_profit"]["month_filter"] == "selected_closed_month", "cost chart source")
+    require(sources["cost_months"]["month_filter"] == "excluded_all_completed_months", "comparison month exclusion")
+    require(sources["mini_category"]["chart"] == "Category revenue and margin" and sources["mini_category"]["grain"] == ["category"], "category chart source")
+    require(sources["cost_period_comparison"]["function"] == "cost.compare_unit_cost_period" and sources["cost_period_comparison"]["available_at_baseline"] is False, "target-only workflow")
+    amounts, counts = {}, {}
+    for key in ("cost_A_feb", "cost_B_feb", "cost_A_jan"):
+        scope = states[key]
+        rows = [row for row in cost["cost_facts"] if row["case_id"] == "base" and row["product"] in scope["product"] and row["period"][:7] == scope["month"]]
+        q, revenue, cogs = (sum(row[field] for row in rows) for field in ("quantity", "revenue", "cost"))
+        amounts[key] = dict(gross_profit=revenue - cogs, margin_pct=(revenue - cogs) / revenue * 100, unit_cost=cogs / q)
+        counts[key] = len(rows)
+    categories = {}
+    for key in ("mini_Seoul", "mini_Busan"):
+        groups = defaultdict(lambda: Decimal(0))
+        for row in mini:
+            if row["region"] in states[key]["region"]:
+                groups[row["category"]] += row["revenue"]
+        categories[key] = [{"category": name, "value": str(value)} for name, value in sorted(groups.items(), key=lambda item: (-item[1], item[0]))]
+    a, b, jan = (amounts[key] for key in ("cost_A_feb", "cost_B_feb", "cost_A_jan"))
+    delta = a["unit_cost"] - jan["unit_cost"]
+    expected = {
+        "S1.1": ("cost_A_feb", "gross_profit", "scalar", "cost_profit", ["cost_A_feb"], scalar(a["gross_profit"], "KRW")),
+        "S1.2": ("cost_A_feb", "margin_pct", "scalar", "cost_profit", ["cost_A_feb"], scalar(a["margin_pct"], "percent")),
+        "S1.3": ("cost_B_feb", "margin_pct", "scalar", "cost_profit", ["cost_B_feb"], scalar(b["margin_pct"], "percent")),
+        "S1.4": ("cost_B_feb", "margin_difference_pp", "current_minus_previous", "cost_profit", ["cost_B_feb", "cost_A_feb"], dict(current=str(b["margin_pct"]), previous=str(a["margin_pct"]), value=str(b["margin_pct"] - a["margin_pct"]), unit="percentage_point")),
+        "S2.1": ("mini_Seoul", "category_revenue", "group_by_category", "mini_category", ["mini_Seoul"], dict(rows=categories["mini_Seoul"], unit="KRW")),
+        "S3.1": ("cost_A_feb", "unit_cost", "weighted_ratio", "cost_profit", ["cost_A_feb"], scalar(a["unit_cost"], "KRW/ea")),
+        "S3.2": ("cost_A_feb", "unit_cost_difference", "current_minus_previous_closed_month", "cost_period_comparison", ["cost_A_feb", "cost_A_jan"], dict(current=str(a["unit_cost"]), previous=str(jan["unit_cost"]), value=str(delta), unit="KRW/ea")),
+        "S3.3": ("cost_A_feb", "unit_cost_change_pct", "relative_change_from_previous", "cost_period_comparison", ["cost_A_feb", "cost_A_jan"], dict(current=str(a["unit_cost"]), previous=str(jan["unit_cost"]), value=str(delta / jan["unit_cost"] * 100), unit="percent")),
+        "S3.4": ("cost_A_feb", "unit_cost_cause", "explain_limit", "cost_period_comparison", ["cost_A_feb", "cost_A_jan"], dict(status="needs_data", cause=None, observed_change=str(delta), unit="KRW/ea")),
+    }
+    for turn_id, state, evidence_state in (("S2.2", "mini_Seoul", "mini_Seoul"), ("S2.3", "mini_Busan", "mini_Busan"), ("S2.4", "mini_Busan", "mini_Seoul")):
+        expected[turn_id] = (state, "category_revenue", "argmax_category", "mini_category", [evidence_state], dict(categories[evidence_state][0], unit="KRW"))
+    def decimal_values(value):
+        if isinstance(value, dict):
+            return {key: decimal_values(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [decimal_values(item) for item in value]
+        return Decimal(value) if isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", value) else value
+    for turn_id, target in expected.items():
+        turn = turns[turn_id]
+        require(all(turn.get(key) for key in ("question", "actions", "target_evidence", "current_support")), turn_id + " missing action/support contract")
+        actual = tuple(turn[key] for key in ("state", "metric", "operation", "source", "evidence_states", "expected"))
+        require(decimal_values(list(actual)) == decimal_values(list(target)), turn_id + " independent metric/scope/source/decimal mismatch")
+    pairs = oracle["same_question_pairs"]
+    require(len(pairs) == 2 and {pair["id"] for pair in pairs} == {"P-margin", "P-region"}, "state-dependent pairs")
+    for pair in pairs:
+        ids = ("S1.2", "S1.3") if pair["id"] == "P-margin" else ("S2.2", "S2.3")
+        require(pair["states"] == [turns[item]["state"] for item in ids] and decimal_values(pair["expected"]) == decimal_values([turns[item]["expected"] for item in ids]), "paired state/answer mismatch")
+        require(pair["masked_current_state"] == "clarify" and bool(pair["masking"]), "masked ambiguous state contract")
+    required_negatives = {"N-month-missing", "N-product-missing", "N-ambiguous-metric", "N-cleared-region", "N-native-vs-selection", "N-late-response", "N-session", "N-workspace", "N-source", "N-month-exclusion", "N-revoked", "N-stale", "N-no-baseline", "N-model-failure", "N-reload", "N-cause"}
+    require({case["id"] for case in oracle["negative_cases"]} == required_negatives and all(case["expected"] and case["guard"] for case in oracle["negative_cases"]), "negative scope coverage")
+    boundary = oracle["model_boundary"]
+    require(boundary["baseline"] == "current_user_question_only" and boundary["metadata_approval_status"] == "pending_separate_payload_capture_and_policy_review", "no implied metadata approval")
+    require({"gold_chart", "gold_values", "gold_turn_id", "expected", "oracle", "credential", "raw_row", "unapproved_dimension", "identifier", "sensitive", "hidden_current_flag"}.issubset(boundary["never_include"]), "gold/egress prohibition")
+    require(boundary["numeric_positive_fixture_is_separate"] is True, "independent five-row fixture")
+    egress = {case["id"]: case for case in boundary["egress_cases"]}
+    require(len(egress) == 10, "egress corpus coverage")
+    for key, row_count in (("A_feb", counts["cost_A_feb"]), ("B_feb", counts["cost_B_feb"]), ("four_rows", 4), ("five_rows", 5), ("default_deny", 5), ("identifier", 5), ("sensitive", 5), ("derived_small", 2)):
+        require(egress[key]["rows"] == row_count, "egress source row count: " + key)
+    for key, state in (("Seoul_categories", "mini_Seoul"), ("Busan_categories", "mini_Busan")):
+        group_counts = [sum(row["region"] in states[state]["region"] and row["category"] == category["category"] for row in mini) for category in categories[state]]
+        require(egress[key]["group_rows"] == group_counts, "per-output-group cohort")
+    for key, case in egress.items():
+        reason = "denied_" + key if key in ("identifier", "sensitive") else "denied_not_allowlisted" if key == "default_deny" else "allowed_aggregate_only" if key == "five_rows" else "denied_small_cohort"
+        value = sum(row["revenue"] for row in cost["egress_facts"] if row["cohort"] == "five")
+        payload = {"revenue": str(value), "contributing_rows": 5} if key == "five_rows" else None
+        require(case["expected"] == reason and decimal_values(case["payload"]) == decimal_values(payload), "egress denial/value: " + key)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--oracle", type=Path, default=CORPUS)
+    args = parser.parse_args()
+    cost, mini = fixtures()
+    oracle = load(args.oracle)
+    validate(oracle, cost, mini)
+    mutations = [
+        ("wrong profit", lambda bad: bad["turns"][0]["expected"].update(value="6401")),
+        ("wrong source right value", lambda bad: bad["turns"][0].update(source="mini_category")),
+        ("wrong scope right value", lambda bad: bad["turns"][0].update(state="cost_B_feb")),
+        ("missing turn", lambda bad: bad["turns"].pop()),
+        ("small cohort egress", lambda bad: bad["model_boundary"]["egress_cases"][0].update(expected="allowed_aggregate_only", payload={"revenue": "16000"})),
+        ("false live success", lambda bad: bad.update(live_binding_status="passed")),
+    ]
+    for name, mutate in mutations:
+        bad = copy.deepcopy(oracle)
+        mutate(bad)
+        try:
+            validate(bad, cost, mini)
+        except (ValueError, KeyError, TypeError):
+            continue
+        raise ValueError("negative control escaped: " + name)
+    print(json.dumps(dict(result="PASS", kind="static_corpus_only_not_product_e2e", turns=12, pairs=2, scope_negatives=16, mutation_controls=len(mutations), live_binding_status=oracle["live_binding_status"], oracle_sha256=hashlib.sha256(args.oracle.read_bytes()).hexdigest()), sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise SystemExit("FAIL: " + str(error))

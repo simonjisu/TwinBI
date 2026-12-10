@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 0 ]; then
+    echo 'Usage: ./scripts/validate-cost-context (local synthetic runtime only)' >&2
+    exit 64
+fi
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+compose() {
+    env -u TWINBI_PROJECT_NAME -u COMPOSE_PROJECT_NAME -u POSTGRES_PASSWORD -u WEB_PORT -u ODOO_COST_PORT \
+        docker compose --env-file "$root/runtime/.env" -f "$root/runtime/compose.yaml" "$@"
+}
+reader=$(sed -n 's/^ODOO_COST_READER_PASSWORD=//p' "$root/runtime/.env")
+printf '%s\n' "$reader" | grep -Eq '^[0-9a-f]{64}$' || exit 1
+output=$(compose exec -T -e "TWINBI_COST_READER_PASSWORD=$reader" api python validate_w1.py --prepare)
+dataset_id=$(printf '%s\n' "$output" | sed -n 's/^W1_DATASET //p')
+"$root/scripts/prepare-cost-dashboard" "$dataset_id"
+"$root/scripts/prepare-cost-dashboard" "$dataset_id"
+compose exec -T api python validate_w1.py

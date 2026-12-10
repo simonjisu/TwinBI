@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# E0 owns only uniquely named, disposable containers; it accepts no source URL.
+if (( $# )); then
+    echo "Usage: ./scripts/validate-odoo19-cost-probe" >&2
+    exit 64
+fi
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ODOO_IMAGE="odoo:19.0-20260817@sha256:f99ffac95cb39a0924622ea4118481c95651d9c84187e5b30a21c2cc4419c7dd"
+POSTGRES_IMAGE="postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685"
+RUN_ID="$(od -An -N 8 -tx1 /dev/urandom | tr -d ' \n')"
+NETWORK_NAME="twinbi-e0-${RUN_ID}"
+DATABASE_CONTAINER="twinbi-e0-db-${RUN_ID}"
+ODOO_CONTAINER="twinbi-e0-odoo-${RUN_ID}"
+SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/twinbi-e0.XXXXXX")"
+FIXTURE_PASSWORD="$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')"
+
+cleanup() {
+    docker rm --force "${ODOO_CONTAINER}" "${DATABASE_CONTAINER}" >/dev/null 2>&1 || true
+    docker network rm "${NETWORK_NAME}" >/dev/null 2>&1 || true
+    # Only files created by this invocation; never remove caller-supplied paths.
+    rm -f -- "${SCRATCH_DIR}/init.log" "${SCRATCH_DIR}/probe.log"
+    rmdir -- "${SCRATCH_DIR}" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+docker network create --internal "${NETWORK_NAME}" >/dev/null
+docker run --detach --name "${DATABASE_CONTAINER}" \
+    --network "${NETWORK_NAME}" --network-alias db \
+    --memory 1g --cpus 2 --pids-limit 256 \
+    --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=768m \
+    --env POSTGRES_USER=odoo --env "POSTGRES_PASSWORD=${FIXTURE_PASSWORD}" \
+    "${POSTGRES_IMAGE}" >/dev/null
+
+ready=false
+for _ in {1..30}; do
+    if docker exec "${DATABASE_CONTAINER}" pg_isready --username odoo >/dev/null 2>&1; then
+        ready=true
+        break
+    fi
+    sleep 1
+done
+[[ "${ready}" == true ]] || { echo "Disposable PostgreSQL did not become ready" >&2; exit 1; }
+
+odoo_args=(--rm --name "${ODOO_CONTAINER}" --network "${NETWORK_NAME}"
+    --memory 2g --cpus 2 --pids-limit 256 --cap-drop ALL
+    --security-opt no-new-privileges:true
+    --env HOST=db --env USER=odoo --env "PASSWORD=${FIXTURE_PASSWORD}"
+    --tmpfs /var/lib/odoo:rw,noexec,nosuid,nodev,size=256m,uid=100,gid=101,mode=0700)
+
+echo "E0_IMAGES: odoo=${ODOO_IMAGE} postgres=${POSTGRES_IMAGE}"
+echo "E0: initialize pinned Community sales/purchase/stock/accounting (no HTTP or external network)"
+if ! docker run "${odoo_args[@]}" "${ODOO_IMAGE}" \
+    --database=twinbi_e0_cost_probe --init=sale_management,purchase_stock,sale_stock,l10n_kr \
+    --without-demo=True --stop-after-init --no-http --max-cron-threads=0 \
+    >"${SCRATCH_DIR}/init.log" 2>&1; then
+    tail -60 "${SCRATCH_DIR}/init.log" >&2
+    exit 1
+fi
+
+echo "E0: execute real ORM business transactions and compare hand-authored expectations"
+if ! docker run --interactive "${odoo_args[@]}" "${ODOO_IMAGE}" odoo shell \
+    --database=twinbi_e0_cost_probe --no-http --max-cron-threads=0 \
+    <"${ROOT_DIR}/validation/odoo19_cost_probe/probe.py" \
+    >"${SCRATCH_DIR}/probe.log" 2>&1; then
+    tail -80 "${SCRATCH_DIR}/probe.log" >&2
+    exit 1
+fi
+grep '^E0_' "${SCRATCH_DIR}/probe.log"
+grep -q '^E0_RESULT: PASS$' "${SCRATCH_DIR}/probe.log"

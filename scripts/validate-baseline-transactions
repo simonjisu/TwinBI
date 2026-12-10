@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Offline fake-session/ORM checks; imports no real driver or service."""
+from contextlib import nullcontext
+from copy import deepcopy
+import importlib.util
+import json
+from pathlib import Path
+import runpy
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+fixture = runpy.run_path(str(ROOT / "scripts/validate-cost-baseline"), run_name="baseline_fixture")
+baseline = fixture["bootstrap"]
+baseline.psycopg2.Error = type("DriverError", (Exception,), {})
+sys.modules["bootstrap_cost_dashboard"] = baseline
+spec = importlib.util.spec_from_file_location("transaction_probe", ROOT / "runtime/validate_cost_baseline_transactions.py")
+probe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(probe)
+
+
+class Store:
+    def __init__(self, row, archived, sources):
+        self.rows = [deepcopy(row), deepcopy(archived)]
+        self.sources = sources
+        self.connections = []
+        self.advisory = self.row_lock = None
+        self.triggers = self.rules = self.writes = self.commits = 0
+        self.leak_dirty = self.rollback_failure = False
+
+    def connect(self):
+        connection = Connection(self, len(self.connections) + 1)
+        self.connections.append(connection)
+        return connection
+
+
+class Connection:
+    autocommit = False
+    def __init__(self, store, identifier):
+        self.store, self.identifier = store, identifier
+        self.pending, self.aborted, self.closed = None, False, False
+
+    def cursor(self):
+        return Cursor(self)
+
+    def commit(self):
+        self.store.commits += 1
+        raise AssertionError("data commit forbidden")
+
+    def rollback(self):
+        if self.pending and self.store.rollback_failure:
+            raise baseline.psycopg2.Error("synthetic-credential-canary")
+        self.release()
+
+    def release(self):
+        self.pending, self.aborted = None, False
+        if self.store.advisory is self:
+            self.store.advisory = None
+        if self.store.row_lock is self:
+            self.store.row_lock = None
+
+    def close(self):
+        self.release()
+        self.closed = True
+
+
+class Cursor:
+    def __init__(self, connection):
+        self.connection, self.rowcount = connection, 0
+        self.result = None
+
+    def execute(self, query, parameters=()):
+        c, store = self.connection, self.connection.store
+        if c.aborted:
+            raise AssertionError("query before clearing aborted session")
+        rows = c.pending if c.pending is not None else store.rows
+        if store.leak_dirty and c.pending is None:
+            rows = next((other.pending for other in store.connections if other.pending is not None), rows)
+        active = next((row for row in rows if row["kind"] == "cost"), None)
+        if query.startswith(("SET ", "LOCK TABLE")):
+            self.result = None
+        elif "current_database()" in query:
+            self.result = ("twinbi_app", "twinbi", c.identifier)
+        elif "pg_try_advisory_xact_lock" in query:
+            acquired = store.advisory in (None, c)
+            if acquired:
+                store.advisory = c
+            self.result = (acquired,)
+        elif query.startswith("SELECT to_jsonb(d)"):
+            self.result = (deepcopy(active),) if active else None
+        elif query.startswith("SELECT source_id::text"):
+            self.result = store.sources.get(parameters[0])
+        elif query.startswith("SELECT dataset_id,") or "FOR UPDATE NOWAIT" in query:
+            if store.row_lock not in (None, c):
+                error = baseline.psycopg2.Error("synthetic row contention")
+                error.pgcode = "55P03"
+                c.aborted = True
+                raise error
+            store.row_lock = c
+            self.result = (active["dataset_id"], active["superset_dashboard_id"], deepcopy(active["binding_json"]))
+        elif "FROM pg_trigger" in query:
+            self.result = (store.triggers,)
+        elif "FROM pg_rewrite" in query:
+            self.result = (store.rules,)
+        elif "SELECT relkind" in query:
+            self.result = ("r",)
+        elif query.startswith("UPDATE workspace_dashboards SET kind="):
+            kind, workspace, dataset, dashboard, binding = parameters
+            if (active and active["workspace_id"] == workspace and active["dataset_id"] == dataset
+                    and active["superset_dashboard_id"] == dashboard and active["binding_json"] == json.loads(binding)):
+                c.pending = deepcopy(store.rows)
+                next(row for row in c.pending if row["superset_dashboard_id"] == dashboard)["kind"] = kind
+                self.rowcount = 1
+                store.writes += 1
+            else:
+                self.rowcount = 0
+        elif query.startswith("SELECT kind "):
+            self.result = (next(row for row in rows if row["superset_dashboard_id"] == parameters[1])["kind"],)
+        elif query.startswith("SELECT binding_json "):
+            row = next((row for row in rows if row["kind"] == parameters[1]
+                        and row["dataset_id"] == parameters[2] and row["superset_dashboard_id"] == parameters[3]), None)
+            self.result = (deepcopy(row["binding_json"]),) if row else None
+        elif query.startswith("WITH observation"):
+            assert "s.created_at > sample_now" in query and "s.created_at <= sample_now" in query
+            self.result = [(True, True), (False, False), (False, False), (False, False), (True, True)]
+        else:
+            raise AssertionError("unexpected probe SQL")
+
+    def fetchone(self):
+        return self.result
+
+    def fetchall(self):
+        return self.result
+
+
+class TransactionChecks(fixture["BaselineChecks"]):
+    def setUp(self):
+        super().setUp()
+        baseline.baseline_registration.side_effect = lambda cursor, dataset, **kwargs: self.old if dataset == fixture["OLD"] else self.new
+        self.binding = {"source_id": self.new["source_id"], "dataset_id": fixture["NEW"],
+            "schema_fingerprint": self.new["fingerprint"], "database_id": self.new["bi_database_id"],
+            "superset_dataset_id": self.new["bi_dataset_id"], "dataset_uuid": "synthetic-bi-uuid",
+            "columns": [["product", "TEXT", None]], "metadata": {}, "position": {},
+            "charts": {"303": {"params": {"viz_type": "table"}, "query_context": {"synthetic": "query"}}},
+            "baseline": self.preflight()}
+        self.row = {"workspace_id": "synthetic-workspace", "kind": "cost", "dataset_id": fixture["NEW"],
+                    "superset_dashboard_id": 202, "binding_json": self.binding, "name": "synthetic"}
+        self.archived = {"workspace_id": "synthetic-workspace", "kind": baseline.archived_kind(101),
+            "dataset_id": fixture["OLD"], "superset_dashboard_id": 101, "binding_json": self.old_binding}
+        self.store = Store(self.row, self.archived, {
+            fixture["OLD"]: (self.old["source_id"], "synthetic-workspace"),
+            fixture["NEW"]: (self.new["source_id"], "synthetic-workspace")})
+        patch.object(baseline, "connect_app", side_effect=self.store.connect).start()
+
+    def run_probe(self, **changes):
+        args = dict(workspace="synthetic-workspace", source_id=self.new["source_id"], dataset_id=fixture["NEW"],
+                    dashboard_id=202, expected_row=baseline.binding_digest(self.row))
+        args.update(changes)
+        return probe.run_checks(**args)
+
+    def test_two_fake_sessions_archive_failure_and_cleanup(self):
+        before = deepcopy(self.store.rows)
+        result = self.run_probe()
+        self.assertEqual(result["status"], "PASS")
+        self.assertTrue(result["original_full_row_restored"])
+        self.assertTrue(result["archive_failure_rollback"]["session_b_saw_committed_only"])
+        self.assertEqual((self.store.writes, self.store.commits), (1, 0))
+        self.assertEqual(self.store.rows, before)
+        self.assertTrue(all(connection.closed for connection in self.store.connections))
+
+    def test_noninternal_trigger_blocks_archive_without_writes(self):
+        self.store.triggers = 1
+        result = self.run_probe()
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(self.store.writes, 0)
+
+    def test_mismatched_pin_cannot_archive(self):
+        with self.assertRaisesRegex(RuntimeError, "pins changed"):
+            self.run_probe(expected_row="sha256:" + "0" * 64)
+        self.assertEqual(self.store.writes, 0)
+
+    def test_dirty_visibility_or_failed_rollback_is_not_pass(self):
+        self.store.leak_dirty = True
+        with self.assertRaises(RuntimeError):
+            self.run_probe()
+        self.assertEqual(self.store.commits, 0)
+
+    def test_rollback_failure_is_uncertain_and_closes_all_sessions(self):
+        self.store.rollback_failure = True
+        with self.assertRaisesRegex(RuntimeError, "outcome uncertain"):
+            self.run_probe()
+        self.assertTrue(all(connection.closed for connection in self.store.connections))
+        self.assertEqual(self.store.commits, 0)
+
+    def fake_bi(self):
+        table, dashboard, chart = type("Table", (), {}), type("Dashboard", (), {}), type("Chart", (), {})
+        self.bi_table = SimpleNamespace(database_id=self.new["bi_database_id"], schema="public",
+            table_name="twinbi_invoiced_product_cost_v1", uuid="synthetic-bi-uuid", sql=None,
+            fetch_values_predicate=None, template_params="{}", main_dttm_col="invoice_month",
+            columns=[SimpleNamespace(column_name="product", type="TEXT", expression=None)])
+        self.bi_dashboard = SimpleNamespace(uuid=baseline.uuid5(baseline.NAMESPACE, f"{fixture['NEW']}:dashboard"),
+            json_metadata="{}", position_json="{}", slices=[SimpleNamespace(id=303)])
+        self.bi_chart = SimpleNamespace(datasource_id=self.new["bi_dataset_id"], datasource_type="table",
+            viz_type="table", params=json.dumps(self.binding["charts"]["303"]["params"]),
+            query_context=json.dumps(self.binding["charts"]["303"]["query_context"]))
+        objects = {table: self.bi_table, dashboard: self.bi_dashboard, chart: self.bi_chart}
+        session = SimpleNamespace(no_autoflush=nullcontext(), get=lambda kind, identifier: objects[kind],
+            commit=lambda: self.fail("reconciliation committed BI"), add=lambda *args: self.fail("reconciliation created BI"))
+        modules = {name: ModuleType(name) for name in ("superset", "superset.connectors", "superset.connectors.sqla",
+            "superset.connectors.sqla.models", "superset.models", "superset.models.dashboard", "superset.models.slice")}
+        modules["superset"].db = SimpleNamespace(session=session)
+        modules["superset.connectors.sqla.models"].SqlaTable = table
+        modules["superset.models.dashboard"].Dashboard = dashboard
+        modules["superset.models.slice"].Slice = chart
+        patch.dict(sys.modules, modules).start()
+
+    def observe(self):
+        cursor = self.store.connect().cursor()
+        return baseline.inspect_adoption(cursor, "synthetic-workspace", fixture["NEW"], fixture["OLD"],
+            self.expected, baseline.registration_digest(self.old), "synthetic-user-decision",
+            self.new["source_id"], 202, baseline.binding_digest(self.row))
+
+    def test_unknown_ack_matching_ids_never_recreates_even_after_five_minutes(self):
+        self.fake_bi()
+        self.new["recent"] = False
+        result = self.observe()
+        self.assertEqual(result["status"], "adoption_already_applied_metadata_verified")
+        self.assertFalse(result["retry_allowed"])
+        self.assertFalse(result["registration_recent"])
+        self.assertEqual((self.store.writes, self.store.commits), (0, 0))
+
+    def test_unknown_ack_bi_mismatch_stays_blocked(self):
+        self.fake_bi()
+        self.bi_table.database_id = -1
+        with self.assertRaisesRegex(RuntimeError, "retry forbidden"):
+            self.observe()
+        self.assertEqual(self.store.writes, 0)
+
+    def test_freshness_excludes_decision_and_query_time_from_digest(self):
+        original = baseline.registration_digest(self.new)
+        self.new["recent"] = False
+        self.assertEqual(original, baseline.registration_digest(self.new))
+        self.assertIn("s.created_at", baseline.REGISTRATION_FRESH_SQL)
+        self.assertNotIn("decision", baseline.REGISTRATION_FRESH_SQL)
+        self.assertNotIn("query", baseline.REGISTRATION_FRESH_SQL)
+
+    def test_app_close_failure_still_rolls_back_superset_and_is_uncertain(self):
+        attempted = []
+        def close():
+            attempted.append("app_close")
+            raise RuntimeError("synthetic-credential-canary")
+        connection = SimpleNamespace(rollback=lambda: attempted.append("app_rollback"), close=close)
+        session = SimpleNamespace(rollback=lambda: attempted.append("bi_rollback"))
+        with self.assertRaisesRegex(RuntimeError, "cleanup uncertain") as caught:
+            baseline.cleanup_observation(connection, session)
+        self.assertEqual(attempted, ["app_rollback", "app_close", "bi_rollback"])
+        self.assertNotIn("synthetic-credential-canary", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

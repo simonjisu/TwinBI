@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+if ! { [ "$#" -eq 1 ] || { [ "$#" -eq 9 ] && [ "$2" = --adopt-from ] && [ "$4" = --expected-binding ] && [ "$6" = --expected-source ] && [ "$8" = --decision-ref ]; } || { [ "$#" -eq 5 ] && [ "$2" = --rollback-to ] && [ "$4" = --expected-binding ]; }; }; then
+    echo 'Usage: ./scripts/prepare-cost-dashboard <dataset UUID> [--adopt-from <old dataset UUID> --expected-binding <digest> --expected-source <digest> --decision-ref <approval reference> | --rollback-to <old dataset UUID> --expected-binding <digest>]' >&2
+    exit 64
+fi
+python3 -c 'import sys,uuid; assert str(uuid.UUID(sys.argv[1])) == sys.argv[1]' "$1"
+if [ "$#" -gt 1 ]; then
+    python3 -c 'import sys,uuid,re; assert str(uuid.UUID(sys.argv[1])) == sys.argv[1]; assert re.fullmatch("sha256:[0-9a-f]{64}",sys.argv[2])' "$3" "$5"
+fi
+if [ "$#" -eq 9 ]; then
+    python3 -c 'import sys,re; assert re.fullmatch("sha256:[0-9a-f]{64}",sys.argv[1]); assert re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}",sys.argv[2])' "$7" "$9"
+fi
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+compose() {
+    env -u TWINBI_PROJECT_NAME -u COMPOSE_PROJECT_NAME -u POSTGRES_PASSWORD -u WEB_PORT -u ODOO_COST_PORT \
+        docker compose --env-file "$root/runtime/.env" -f "$root/runtime/compose.yaml" "$@"
+}
+if [ "$#" -eq 1 ] || [ "$2" != --rollback-to ]; then
+    compose exec -T api python -c '
+import sys
+from app import connect
+from odoo_cost_mapping import cost_preview
+with connect() as connection:
+    owner = connection.execute("SELECT d.workspace_id,i.user_id FROM source_datasets d JOIN local_identities i ON i.workspace_id=d.workspace_id WHERE d.dataset_id=%s", (sys.argv[1],)).fetchone()
+if owner is None:
+    raise SystemExit("registered dataset not found")
+cost_preview(connect, owner[0], sys.argv[1], owner[1])
+print("E2 live dataset verified")
+' "$1"
+fi
+compose run --rm --no-deps superset-bootstrap python /app/pythonpath/bootstrap_cost_dashboard.py "$@"
